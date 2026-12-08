@@ -1,0 +1,132 @@
+# TaskParking config. Copy to ~/.taskparking/config.toml (or set TASKPARKING_CONFIG).
+# Every key is optional; omit the file entirely for defaults.
+
+[daemon]
+# tick_seconds = 2.0          # watcher loop cadence
+# idle_upstream_seconds = 120 # stop a spawned stdio upstream this long after its last park ends
+# default_expiry_hours = 168  # parks expire after 7 days unless told otherwise
+# auto_start = true           # the stdio front starts the daemon if none is running
+
+[discovery]
+# Read upstream server definitions from host MCP configs. Entries here override
+# discovered ones by name. Set to false to disable a source.
+# claude_code = true
+# codex = true
+# opencode = true
+# project_mcp_json = true     # ./.mcp.json in the front's cwd
+
+# Explicit upstreams (same shapes as host configs). Needed for servers the host
+# doesn't know about, or to force HTTP over stdio.
+# [upstreams.expert-desk]
+# url = "https://expert-desk.example.com/mcp"
+# headers = { Authorization = "Bearer ${EXPERT_DESK_TOKEN}" }   # ${VAR} expands from the daemon's env at spawn time
+# -- or --
+# command = "uvx"
+# args = ["expert-desk-mcp"]
+# env = { EXPERT_DESK_TOKEN = "${EXPERT_DESK_TOKEN}" }
+# spawn = "auto"              # auto | never  (never: daemon refuses to spawn; park goes to blocked_auth)
+
+[webhook_receiver]
+# Inbound HTTP listener that completes `webhook` parks (POST /webhook/<token>). Off by default.
+# enabled = false
+# host = "127.0.0.1"          # keep loopback; expose with a tunnel (see docs/DEPLOYMENT.md)
+# port = 8787
+# public_url = "https://my-laptop.tailnet-name.ts.net"   # used to build the webhook_url handed to agents
+# secret = "${TASKPARKING_INBOUND_SECRET}"  # if set, POSTs must carry X-TaskParking-Signature: sha256=<hmac>
+#                                           # (not needed for deliveries signed with the park's own secret)
+# max_body_bytes = 1000000
+# require_signature = false   # true: parks with a whsec_ secret only accept signed (MCP Events format) POSTs
+
+[wakers]
+# Which waker fires by default when a park completes: notify (start no agent; just tell the
+# park's contacts), command (resume the agent's session), webhook, or a [targets.*] name.
+# default = "notify"
+# retries = 3                 # HTTP wakers retry connection errors / 429 / 5xx this many times
+# retry_backoff_s = 2.0
+
+[notify]
+# Who hears about parks and when. People are told after EVERY wake attempt, whatever the waker.
+# Messages say which park and how to resume it; they never contain the result.
+# contacts_file = "contacts.yaml"   # relative to this file; see contacts.example.yaml
+# default = ["me"]                  # built-in ids: me (desktop toast here), log (log only)
+# on = ["done", "failed", "expired", "input_required", "wake_failed", "blocked_auth"]   # + "cancelled"
+# webhook_secret = "${TASKPARKING_NOTIFY_SECRET}"   # signs `webhook` contacts and webhook routes
+
+# TaskParking doesn't send email (or Teams, SMS, ...) itself. Name a route per method:
+# [notify.routes.email]
+# mcp = { server = "mail", tool = "send_email", args = { to = "{address}", subject = "{title}", body = "{body}" } }
+# -- or --
+# webhook = "https://prod-00.westus.logic.azure.com/workflows/..."   # e.g. a Power Automate flow that sends mail
+
+[store]
+# backend = "sqlite"          # sqlite (~/.taskparking/parked.sqlite) | postgres
+# dsn = "${TASKPARKING_PG_DSN}"   # postgres only: postgresql://user:pass@host:5432/taskparking
+
+# Named wake targets: start a cloud agent run when a park finishes. A park picks one with waker="<name>".
+# [targets.sales-copilot]
+# type = "power_automate"     # a flow: "When an HTTP request is received" -> Copilot Studio "Execute Agent"
+# url = "${SALES_COPILOT_FLOW_URL}"
+# [targets.research-gpt]
+# type = "chatgpt"            # a ChatGPT workspace agent with an API channel
+# trigger_id = "agtch_..."
+# token = "${CHATGPT_AGENT_TOKEN}"
+# [targets.ci]
+# type = "webhook"
+# url = "https://ci.example.com/hooks/taskparking"
+# secret = "${CI_HOOK_SECRET}"
+
+[hosted]
+# Serve TaskParking over HTTPS to Copilot Studio, ChatGPT and laptops (see docs/HOSTED.md). Off by default.
+# enabled = false
+# host = "127.0.0.1"          # behind a TLS reverse proxy
+# port = 8000
+# public_url = "https://tp.example.com"
+# mcp_path = "/mcp"
+# auth = "tokens+oidc"        # tokens | oidc | tokens+oidc | none (127.0.0.1 only, for tests)
+# tenant_claim = "tid"        # which sign-in claim names the company / the user / their email
+# user_claim = "oid"
+# email_claim = "preferred_username"
+# default_tenant = "default"
+# allowed_tenants = []        # set when your identity provider admits several companies
+# ticket_upstreams = []       # upstreams signed-in callers may make the daemon poll (default: none)
+# relay_job_timeout_hours = 24
+# relay_event_poll_ms = 5000  # how often a relay's event stream checks for new jobs
+# [hosted.oidc]
+# provider = "azure"          # azure | oidc | remote
+# client_id = "..."
+# client_secret = "${ENTRA_CLIENT_SECRET}"
+# tenant_id = "..."
+# required_scopes = ["taskparking"]
+# jwt_signing_key = "${TASKPARKING_JWT_KEY}"
+
+[remote]
+# Make this computer's agents park on a hosted TaskParking instead of the local daemon.
+# url = "https://tp.example.com"
+# token = "${TASKPARKING_TOKEN}"      # from `taskparking token create` on the hosted instance
+# machine = "my-laptop"               # default: hostname
+
+[relay]
+# `taskparking relay` runs on the laptop: resumes local agents and shows toasts for hosted parks.
+# poll_wait_seconds = 25
+# allowed_cwd_prefixes = []           # default: your home directory
+# transport = "events"                # events (MCP Events stream; long-poll while it's down) | longpoll
+# mcp_path = "/mcp"                   # the hosted instance's [hosted].mcp_path
+# sweep_seconds = 60                  # with events: also check for jobs this often
+
+[wakers.command]
+# Templates are the ONLY strings the daemon will execute. Placeholders:
+#   {session}  origin session id      {cwd}  origin working directory
+#   {prompt}   the generated wake prompt (passed as ONE argument; never shell-parsed)
+#   {parked_id}
+# Verified 2026-12-07 against vendor docs; re-verify on upgrade.
+# claude = 'claude --print --resume {session} {prompt}'
+# claude_no_session = 'claude --print --continue {prompt}'
+# codex = 'codex exec -C {cwd} resume {session} {prompt}'
+# codex_no_session = 'codex exec -C {cwd} resume --last {prompt}'
+# opencode = 'opencode run --session {session} {prompt}'
+# opencode_no_session = 'opencode run --continue {prompt}'
+# timeout_seconds = 1800
+
+[wakers.webhook]
+# url = "https://n8n.example.com/webhook/taskparking"
+# secret = "${TASKPARKING_WEBHOOK_SECRET}"   # HMAC-SHA256 over the body, header X-TaskParking-Signature

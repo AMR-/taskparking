@@ -1,0 +1,149 @@
+"""Data model for parked items."""
+
+from __future__ import annotations
+
+import json
+import secrets
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+# Status lifecycle:
+#   waiting -> waking -> done            (normal)
+#   waiting -> blocked_auth              (upstream can't be reached/authed; notify once, no retry loop)
+#   waiting -> waking -> input_required  (upstream task asked a question; agent is woken to answer)
+#   input_required -> waiting            (answer() forwarded the reply via tasks/update)
+#   waiting -> failed / cancelled / expired
+#   waking  -> wake_failed               (result is kept; resume() still works; waker can be retried)
+WAITING = "waiting"
+WAKING = "waking"
+DONE = "done"
+WAKE_FAILED = "wake_failed"
+BLOCKED_AUTH = "blocked_auth"
+INPUT_REQUIRED = "input_required"
+FAILED = "failed"
+CANCELLED = "cancelled"
+EXPIRED = "expired"
+
+TERMINAL = {DONE, WAKE_FAILED, FAILED, CANCELLED, EXPIRED}
+ACTIVE = {WAITING, BLOCKED_AUTH, INPUT_REQUIRED}   # cancellable; not finished
+POLLING = {WAITING, WAKING}                         # wait() keeps waiting only in these
+
+# wait_kind values
+WAIT_TASK = "task"        # an MCP Tasks handle on an upstream server (proxy / call path)
+WAIT_TICKET = "ticket"    # poll a check-tool on an upstream server (side-by-side path)
+WAIT_TIMER = "timer"      # wake at a wall-clock time
+WAIT_WEBHOOK = "webhook"  # wake when a signed POST arrives with this token
+WAIT_EVENT = "event"      # wake on the first matching event from an upstream's Events extension
+
+WAIT_KINDS = {WAIT_TASK, WAIT_TICKET, WAIT_TIMER, WAIT_WEBHOOK, WAIT_EVENT}
+
+# Owner of parks created through the local socket (single-user profile)
+LOCAL_TENANT = "local"
+LOCAL_USER = "local"
+
+# Events a human can be notified about (statuses plus wake_failed / blocked_auth)
+NOTIFY_EVENTS = {DONE, FAILED, EXPIRED, INPUT_REQUIRED, WAKE_FAILED, BLOCKED_AUTH, CANCELLED}
+DEFAULT_NOTIFY_ON = [DONE, FAILED, EXPIRED, INPUT_REQUIRED, WAKE_FAILED, BLOCKED_AUTH]
+
+
+def new_id() -> str:
+    # Short, model-friendly ids: P-7f3a2c9e (32 bits; the store retries on collision)
+    return "P-" + secrets.token_hex(4)
+
+
+@dataclass
+class Parked:
+    id: str
+    created_at: float
+    handoff: str
+    wait_kind: str
+    status: str = WAITING
+    origin_agent: str | None = None        # claude | codex | opencode | unknown
+    origin_session_id: str | None = None
+    cwd: str | None = None
+    # task wait
+    upstream_server: str | None = None
+    upstream_task_id: str | None = None
+    # ticket wait
+    check_tool: str | None = None
+    check_args: dict[str, Any] = field(default_factory=dict)
+    # timer wait
+    wake_at: float | None = None
+    # webhook wait (also event parks delivered by webhook)
+    webhook_token: str | None = None
+    webhook_secret: str | None = None   # whsec_ secret for Standard Webhooks (Events-format) deliveries
+    # polling bookkeeping
+    poll_interval_s: float = 5.0
+    next_poll_at: float = 0.0
+    attempts: int = 0
+    last_error: str | None = None
+    # outcome
+    result: Any = None
+    waker: str = "notify"
+    woken_at: float | None = None
+    expires_at: float | None = None
+    outcome: str | None = None   # intended final status, recorded when the park is claimed for waking
+    wake_attempt: str | None = None  # ties an asynchronous wake report to this claim
+    # ownership (hosted profile). Local parks belong to tenant "local", user "local".
+    tenant: str = LOCAL_TENANT
+    user_id: str = LOCAL_USER
+    user_email: str | None = None   # hosted: the signed-in user's address, for the built-in `me` contact
+    # what people see in notifications and lists (short, one line, written by the agent)
+    label: str | None = None
+    # contact ids to notify; None = the configured default
+    notify: list[str] | None = None
+    # where the parking agent runs: local | copilot | chatgpt | <target type> | unknown
+    platform: str | None = None
+    # the laptop (relay machine id) a remote local agent parked from; wakes go through its relay
+    origin_machine: str | None = None
+    # a link to the conversation the wake started, when the platform returns one
+    wake_link: str | None = None
+
+    @property
+    def needs_input(self) -> bool:
+        return (self.status == INPUT_REQUIRED or
+                (self.status in (WAKING, WAKE_FAILED) and self.outcome == INPUT_REQUIRED))
+
+    def to_row(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["check_args"] = json.dumps(self.check_args)
+        d["result"] = json.dumps(self.result) if self.result is not None else None
+        d["notify"] = json.dumps(self.notify) if self.notify is not None else None
+        return d
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> "Parked":
+        row = dict(row)
+        row["check_args"] = json.loads(row.get("check_args") or "{}")
+        r = row.get("result")
+        row["result"] = json.loads(r) if r else None
+        n = row.get("notify")
+        row["notify"] = json.loads(n) if n else None
+        known = cls.__dataclass_fields__  # type: ignore[attr-defined]
+        return cls(**{k: v for k, v in row.items() if k in known})
+
+    def public(self) -> dict[str, Any]:
+        """What the model sees. Never includes secrets (webhook_token, webhook_secret) or internal poll state."""
+        return {
+            "parked_id": self.id,
+            "status": self.status,
+            "wait_kind": self.wait_kind,
+            "created_at": self.created_at,
+            "origin": {
+                "agent": self.origin_agent,
+                "session_id": self.origin_session_id,
+                "cwd": self.cwd,
+                "platform": self.platform,
+                "machine": self.origin_machine,
+            },
+            "label": self.label,
+            "user": self.user_id,
+            "notify": self.notify,
+            "upstream_server": self.upstream_server,
+            "handoff": self.handoff,
+            "result": self.result,
+            "last_error": self.last_error,
+            "woken_at": self.woken_at,
+            "wake_link": self.wake_link,
+            "expires_at": self.expires_at,
+        }

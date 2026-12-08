@@ -1,0 +1,11 @@
+# Keep private files and local state out of the hosted build context.
+local/
+.git/
+.taskparking/
+.venv/
+.ruff_cache/
+.pytest_cache/
+**/__pycache__/
+**/taskparking.env
+**/*.sqlite
+**/*.sqlite-*

@@ -1,0 +1,35 @@
+# Hosted TaskParking: a starting config. Copy, edit the marked lines, mount as /data/config.toml.
+# Secrets come from the environment (see taskparking.env.example), never from this file.
+
+[hosted]
+enabled = true
+host = "0.0.0.0"                       # inside the container; publish only to 127.0.0.1 or your proxy
+port = 8000
+public_url = "https://tp.example.com"  # EDIT: the HTTPS URL your proxy serves
+auth = "tokens+oidc"                   # or "tokens" to start without company sign-in
+# allowed_tenants = ["<your Entra directory id>"]   # EDIT if the Entra app is multi-tenant
+
+[hosted.oidc]                          # EDIT or remove (with auth = "tokens")
+provider = "azure"
+client_id = "${ENTRA_CLIENT_ID}"
+client_secret = "${ENTRA_CLIENT_SECRET}"
+tenant_id = "${ENTRA_TENANT_ID}"
+required_scopes = ["taskparking"]
+jwt_signing_key = "${TASKPARKING_JWT_KEY}"
+
+[store]
+backend = "sqlite"                     # "postgres" + dsn for several instances / managed backups
+# dsn = "${TASKPARKING_PG_DSN}"
+
+[webhook_receiver]
+# Webhook parks complete at {public_url}/webhook/<token> on the hosted server itself.
+# secret = "${TASKPARKING_INBOUND_SECRET}"   # require signed completions
+
+[notify]
+default = ["me"]                       # the signed-in user
+# Hosted users need a route to be reached outside a laptop relay:
+# [notify.routes.email]
+# webhook = "${EMAIL_FLOW_URL}"        # e.g. Power Automate: HTTP request -> Send an email (V2)
+
+[wakers]
+default = "notify"

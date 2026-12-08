@@ -1,0 +1,8 @@
+# TLS in front of hosted TaskParking. Caddy gets and renews the certificate itself.
+#   caddy run --config deploy/hosted/Caddyfile
+tp.example.com {
+	# flush_interval -1: pass streamed MCP responses and relay long-polls through without buffering.
+	reverse_proxy 127.0.0.1:8000 {
+		flush_interval -1
+	}
+}

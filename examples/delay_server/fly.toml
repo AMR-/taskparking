@@ -1,0 +1,33 @@
+# Fly.io: `fly launch --copy-config --no-deploy` from the repo root, then `fly volumes create delay_data --size 1`, then `fly deploy`.
+app = "taskparking-delay"          # change to a name you own
+primary_region = "iad"
+
+[build]
+  dockerfile = "examples/delay_server/Dockerfile"
+
+[env]
+  MAX_DELAY_S = "86400"
+  MAX_PENDING = "1000"
+  DELAY_DB = "/data/delay-tickets.sqlite"
+  DELAY_CALLBACKS = "strict"
+
+[[mounts]]
+  source = "delay_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = false      # a stopped machine can't finish delays on time
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

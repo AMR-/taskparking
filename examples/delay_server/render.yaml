@@ -1,0 +1,22 @@
+# Render blueprint. Use a paid instance: the free tier sleeps and would miss delays.
+services:
+  - type: web
+    name: taskparking-delay
+    runtime: docker
+    dockerfilePath: ./examples/delay_server/Dockerfile
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: delay-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: MAX_DELAY_S
+        value: "86400"
+      - key: MAX_PENDING
+        value: "1000"
+      - key: DELAY_DB
+        value: /data/delay-tickets.sqlite
+      - key: DELAY_CALLBACKS
+        value: strict

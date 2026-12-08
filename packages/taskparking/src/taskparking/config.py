@@ -1,0 +1,386 @@
+"""Config file, paths, and upstream server specs.
+
+Paths (override root with TASKPARKING_HOME):
+  ~/.taskparking/config.toml   user config (optional)
+  ~/.taskparking/parked.sqlite store
+  ~/.taskparking/daemon.sock   front<->daemon socket (Windows: daemon.port file + TCP)
+  ~/.taskparking/daemon.lock   pidfile/lock
+  ~/.taskparking/daemon.log
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# ${NAME} (TaskParking, Claude Code) and {env:NAME} (OpenCode)
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def home() -> Path:
+    return Path(os.environ.get("TASKPARKING_HOME", Path.home() / ".taskparking")).expanduser()
+
+
+def config_path() -> Path:
+    return Path(os.environ.get("TASKPARKING_CONFIG", home() / "config.toml")).expanduser()
+
+
+class MissingSecret(RuntimeError):
+    """A configured ${VAR} secret expanded to empty. Fail closed rather than run unsigned."""
+
+
+def require_secret(configured: str | None, what: str, env: dict[str, str] | None = None) -> str | None:
+    """None if not configured; the expanded value if configured; raises if configured but empty."""
+    if not configured:
+        return None
+    value = expand_env(configured, env)
+    if not value:
+        raise MissingSecret(f"{what}: secret is configured as {configured!r} but expands to empty in the daemon's environment")
+    return value
+
+
+def expand_env(value: Any, env: dict[str, str] | None = None) -> Any:
+    """Expand ${VAR} from the daemon's environment at spawn time. Never persisted."""
+    env = os.environ if env is None else env
+
+    def one(s: str) -> str:
+        return _VAR.sub(lambda m: env.get(m.group(1) or m.group(2), ""), s)
+
+    if isinstance(value, str):
+        return one(value)
+    if isinstance(value, list):
+        return [expand_env(v, env) for v in value]
+    if isinstance(value, dict):
+        return {k: expand_env(v, env) for k, v in value.items()}
+    return value
+
+
+@dataclass
+class UpstreamSpec:
+    """How to reach one upstream MCP server. Secrets stay as ${VAR} references
+    until the moment of connection."""
+
+    name: str
+    url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    command: str | None = None
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+    spawn: str = "auto"  # auto | never
+    source: str = "config"  # config | claude_code | codex | opencode | project_mcp_json | in_memory
+
+    @property
+    def is_http(self) -> bool:
+        return bool(self.url)
+
+    def redacted(self) -> dict[str, Any]:
+        """Safe to log / show to the model: no query strings, no values after key-like flags."""
+        url = self.url
+        if url:
+            url = url.split("?", 1)[0].split("#", 1)[0]
+        args: list[str] = []
+        hide_next = False
+        for a in self.args:
+            if hide_next:
+                args.append("<redacted>")
+                hide_next = False
+                continue
+            low = a.lower()
+            if re.match(r"^--?[a-z0-9_-]*(token|key|secret|password|passwd|auth)[a-z0-9_-]*=", low):
+                args.append(a.split("=", 1)[0] + "=<redacted>")
+            elif re.match(r"^--?[a-z0-9_-]*(token|key|secret|password|passwd|auth)[a-z0-9_-]*$", low):
+                args.append(a)
+                hide_next = True
+            elif re.fullmatch(r"(sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}", a):
+                args.append("<redacted>")
+            else:
+                args.append(a)
+        return {
+            "name": self.name,
+            "kind": "http" if self.is_http else "stdio",
+            "url": url,
+            "command": self.command,
+            "args": args,
+            "env_keys": sorted(self.env),
+            "header_keys": sorted(self.headers),
+            "spawn": self.spawn,
+            "source": self.source,
+        }
+
+
+@dataclass
+class DaemonConfig:
+    tick_seconds: float = 2.0
+    idle_upstream_seconds: float = 120.0
+    default_expiry_hours: float = 168.0
+    auto_start: bool = True
+    max_wait_seconds: int = 45
+
+
+@dataclass
+class DiscoveryConfig:
+    claude_code: bool = True
+    codex: bool = True
+    opencode: bool = True
+    project_mcp_json: bool = True
+
+
+@dataclass
+class WakerConfig:
+    default: str = "notify"
+    command: dict[str, Any] = field(default_factory=dict)
+    webhook: dict[str, Any] = field(default_factory=dict)
+    # How often (and how far apart) an HTTP waker retries a failed delivery before the park
+    # goes to wake_failed.
+    retries: int = 3
+    retry_backoff_s: float = 2.0
+
+
+DEFAULT_NOTIFY_ON = ["done", "failed", "expired", "input_required", "wake_failed", "blocked_auth"]
+
+
+@dataclass
+class NotifyConfig:
+    """[notify]: who hears about parks, and when. Contacts live in a separate YAML file.
+
+    contacts_file: path to contacts.yaml (relative paths are relative to the config file).
+                   Without one, the built-in contacts are `me` (desktop toast locally; the
+                   signed-in user when hosted) and `log` (log only).
+    default:       contact ids notified when a park doesn't name its own.
+    on:            events that notify: done failed expired input_required wake_failed blocked_auth cancelled
+    routes:        how to deliver methods TaskParking doesn't send itself (email, teams, sms, ...):
+                   [notify.routes.email] mcp = {server, tool, args} | webhook = "https://..."
+    webhook_secret: signs `webhook` contacts and webhook routes (X-TaskParking-Signature).
+    """
+
+    contacts_file: str | None = None
+    default: list[str] = field(default_factory=lambda: ["me"])
+    on: list[str] = field(default_factory=lambda: list(DEFAULT_NOTIFY_ON))
+    routes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    webhook_secret: str | None = None
+
+
+@dataclass
+class StoreConfig:
+    """[store]: sqlite (default, ~/.taskparking/parked.sqlite) or postgres (dsn, supports ${VAR})."""
+
+    backend: str = "sqlite"
+    dsn: str | None = None
+
+
+@dataclass
+class HostedConfig:
+    """[hosted]: serve TaskParking over HTTPS to cloud agents (Copilot Studio, ChatGPT) and to
+    laptops (remote front, relay). Runs inside the daemon. Put TLS in front (Caddy, nginx, a
+    platform load balancer); bind 127.0.0.1 behind it.
+
+    auth:        "tokens" (API tokens from `taskparking token create`), "oidc" (company sign-in),
+                 "tokens+oidc" (both; recommended), or "none" (only allowed on 127.0.0.1, for tests).
+    oidc:        [hosted.oidc] provider = "azure" | "oidc" | "remote", plus that provider's settings.
+    claims:      which token claims name the company (tenant), the user, and their email.
+    allowed_tenants: tenant ids allowed to sign in (empty = any tenant the identity provider admits;
+                 set this when an Entra app is multi-tenant).
+    """
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8000
+    public_url: str | None = None          # https://tp.example.com  (no path)
+    mcp_path: str = "/mcp"
+    auth: str = "tokens+oidc"
+    oidc: dict[str, Any] = field(default_factory=dict)
+    tenant_claim: str = "tid"
+    user_claim: str = "oid"
+    email_claim: str = "preferred_username"
+    name_claim: str = "name"
+    default_tenant: str = "default"        # for tokens without a tenant claim (single-company installs)
+    allowed_tenants: list[str] = field(default_factory=list)
+    tenants_dir: str | None = None         # default ~/.taskparking/tenants
+    stateless_http: bool = True
+    # Upstream servers signed-in callers may make the daemon poll (ticket parks) or call (`call`).
+    # The daemon uses its own credentials for them, so the default is none: hosted callers
+    # park on webhooks (the service pushes to webhook_url) or timers.
+    ticket_upstreams: list[str] = field(default_factory=list)
+    max_open_parks_per_user: int = 500
+    relay_job_timeout_hours: float = 24.0
+    relay_lease_seconds: float = 120.0
+    max_body_bytes: int = 1_000_000
+    # How often the relay's event stream (MCP Events, taskparking.relay_job) checks for new jobs.
+    relay_event_poll_ms: int = 5_000
+
+
+@dataclass
+class RemoteConfig:
+    """[remote]: make this machine's TaskParking front forward to a hosted instance instead of
+    the local daemon. Parks then live on the hosted instance (one list across Copilot, ChatGPT
+    and laptop agents); run `taskparking relay` here so command wakes and desktop toasts reach
+    this machine."""
+
+    url: str | None = None                 # https://tp.example.com
+    token: str | None = None               # "${TASKPARKING_TOKEN}"
+    machine: str | None = None             # default: this computer's hostname
+    timeout_seconds: float = 60.0
+
+
+@dataclass
+class RelayConfig:
+    """[relay]: the laptop side of a hosted instance (uses [remote] url/token)."""
+
+    poll_wait_seconds: float = 25.0
+    # A wake only runs a resume command whose working directory is under one of these
+    # (default: your home directory). The hosted server sends data, never commands.
+    allowed_cwd_prefixes: list[str] = field(default_factory=list)
+    # "events": learn about new jobs from the hosted instance's MCP Events stream
+    # (taskparking.relay_job, push or poll) and claim them over HTTPS; falls back to the
+    # long-poll while the stream is down. "longpoll": the HTTPS long-poll only.
+    transport: str = "events"
+    mcp_path: str = "/mcp"           # the hosted instance's [hosted].mcp_path
+    sweep_seconds: float = 60.0      # with events: also claim on this schedule, in case one was missed
+
+
+@dataclass
+class WebhookReceiverConfig:
+    """Inbound HTTP listener that completes `webhook` parks.
+
+    Off by default. Binds 127.0.0.1 by default; expose it with a tunnel, not by
+    binding 0.0.0.0 on a laptop. `secret` (supports ${VAR}) makes an HMAC
+    signature mandatory on every delivery that isn't signed with the park's own
+    secret. Each webhook park also gets a `whsec_` secret for Events-format
+    (Standard Webhooks) deliveries; `require_signature` refuses unsigned POSTs
+    for such parks (default off: the URL's token alone is the capability).
+    These settings apply to the hosted server's /webhook route too.
+    """
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8787
+    public_url: str | None = None  # e.g. https://tp.example.ts.net — used to build webhook_url
+    secret: str | None = None
+    max_body_bytes: int = 1_000_000
+    require_signature: bool = False
+
+
+@dataclass
+class Config:
+    daemon: DaemonConfig = field(default_factory=DaemonConfig)
+    discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
+    wakers: WakerConfig = field(default_factory=WakerConfig)
+    webhook_receiver: WebhookReceiverConfig = field(default_factory=WebhookReceiverConfig)
+    upstreams: dict[str, UpstreamSpec] = field(default_factory=dict)
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
+    store: StoreConfig = field(default_factory=StoreConfig)
+    hosted: HostedConfig = field(default_factory=HostedConfig)
+    remote: RemoteConfig = field(default_factory=RemoteConfig)
+    relay: RelayConfig = field(default_factory=RelayConfig)
+    # [targets.<name>]: named wake targets (power_automate, chatgpt, webhook). Tenants add their
+    # own in tenants/<tenant>/wakers.toml.
+    targets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
+    source_path: Path | None = None
+
+    @property
+    def home(self) -> Path:
+        return home()
+
+    @property
+    def config_dir(self) -> Path:
+        return self.source_path.parent if self.source_path is not None else home()
+
+    def resolve_path(self, p: str | None) -> Path | None:
+        """Config-relative path (relative to the config file's directory), with ~ expanded."""
+        if not p:
+            return None
+        path = Path(os.path.expanduser(p))
+        return path if path.is_absolute() else self.config_dir / path
+
+    @property
+    def tenants_dir(self) -> Path:
+        return self.resolve_path(self.hosted.tenants_dir) or (self.home / "tenants")
+
+    @property
+    def tokens_path(self) -> Path:
+        return self.home / "tokens.json"
+
+    @property
+    def store_path(self) -> Path:
+        return self.home / "parked.sqlite"
+
+    @property
+    def socket_path(self) -> Path:
+        return self.home / "daemon.sock"
+
+    @property
+    def port_file(self) -> Path:
+        return self.home / "daemon.port"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.home / "daemon.lock"
+
+    @property
+    def log_path(self) -> Path:
+        return self.home / "daemon.log"
+
+
+def _dc(cls, d: dict[str, Any]):
+    known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+    return cls(**{k: v for k, v in d.items() if k in known})
+
+
+def load_config(path: Path | None = None) -> Config:
+    path = path or config_path()
+    raw: dict[str, Any] = {}
+    if path.exists():
+        raw = tomllib.loads(path.read_text())
+    cfg = Config(raw=raw, source_path=path)
+    if "daemon" in raw:
+        cfg.daemon = _dc(DaemonConfig, raw["daemon"])
+    if "discovery" in raw:
+        cfg.discovery = _dc(DiscoveryConfig, raw["discovery"])
+    if "webhook_receiver" in raw:
+        cfg.webhook_receiver = _dc(WebhookReceiverConfig, raw["webhook_receiver"])
+    if "wakers" in raw:
+        w = raw["wakers"]
+        if "notify" in w:
+            raise ValueError("[wakers.notify] was replaced by [notify] and a contacts file; see docs/NOTIFICATIONS.md")
+        cfg.wakers = WakerConfig(
+            default=w.get("default", "notify"),
+            command=w.get("command", {}),
+            webhook=w.get("webhook", {}),
+            retries=int(w.get("retries", 3)),
+            retry_backoff_s=float(w.get("retry_backoff_s", 2.0)),
+        )
+    if "notify" in raw:
+        n = dict(raw["notify"])
+        cfg.notify = _dc(NotifyConfig, n)
+        cfg.notify.default = list(n.get("default", ["me"]))
+        cfg.notify.on = [str(e).lower() for e in n.get("on", DEFAULT_NOTIFY_ON)]
+        cfg.notify.routes = {str(k): dict(v) for k, v in (n.get("routes") or {}).items()}
+    if "store" in raw:
+        cfg.store = _dc(StoreConfig, raw["store"])
+    if "hosted" in raw:
+        cfg.hosted = _dc(HostedConfig, raw["hosted"])
+    if "remote" in raw:
+        cfg.remote = _dc(RemoteConfig, raw["remote"])
+    if "relay" in raw:
+        cfg.relay = _dc(RelayConfig, raw["relay"])
+    for name, spec in (raw.get("targets") or {}).items():
+        cfg.targets[str(name)] = dict(spec)
+    for name, spec in raw.get("upstreams", {}).items():
+        cfg.upstreams[name] = UpstreamSpec(
+            name=name,
+            url=spec.get("url"),
+            headers=dict(spec.get("headers", {})),
+            command=spec.get("command"),
+            args=list(spec.get("args", [])),
+            env=dict(spec.get("env", {})),
+            cwd=spec.get("cwd"),
+            spawn=spec.get("spawn", "auto"),
+            source="config",
+        )
+    return cfg

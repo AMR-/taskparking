@@ -1,0 +1,130 @@
+"""Named wake targets: start a cloud agent run when a park finishes.
+
+Defined in [targets.<name>] (main config, shared) or tenants/<t>/wakers.toml
+(per company). A park uses one by name: park(..., waker="<name>").
+
+  type = "power_automate"   POST to a Power Automate flow ("When an HTTP request is
+                            received"). The flow runs the Copilot Studio agent with the
+                            message (Microsoft Copilot Studio connector, "Execute Agent").
+      url = "${SALES_FLOW_URL}"
+
+  type = "chatgpt"          Trigger a ChatGPT workspace agent run through its API channel.
+      trigger_id = "agtch_..."             the API channel's trigger id
+      token = "${CHATGPT_AGENT_TOKEN}"     a Workspace Agent access token
+      conversation = "park"                "park" (default): one ChatGPT conversation per park,
+                                           so re-wakes after an answer continue it; "none"
+
+  type = "webhook"          Signed POST (same body as the webhook waker).
+      url = "https://..."
+      secret = "${...}"
+
+Request shapes follow the vendors' docs as of 2026-12 (ChatGPT Workspace Agents API:
+POST /v1/workspace_agents/{agtch_id}/trigger, {"input", "conversation_key"}, Idempotency-Key,
+202 {"conversation_url"}; Power Automate HTTP trigger -> Copilot Studio "Execute Agent").
+VERIFY on first use (docs/HOSTED.md §12, H6-H7).
+
+The message every target receives is the wake prompt: the park id, the outcome,
+the start of the handoff note, an UNTRUSTED preview of the result, and the
+instruction to call TaskParking's `resume` tool.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from taskparking.config import expand_env, require_secret
+from taskparking.wakers.base import WakeContext, Waker
+from taskparking.wakers.httppost import post_json
+from taskparking.wakers.webhook import WebhookWaker
+
+TARGET_TYPES = {"power_automate", "chatgpt", "webhook"}
+PLATFORM_OF = {"power_automate": "copilot", "chatgpt": "chatgpt", "webhook": "webhook"}
+CHATGPT_API = "https://api.chatgpt.com"
+
+
+def validate_target(name: str, spec: dict[str, Any]) -> None:
+    t = spec.get("type")
+    if t not in TARGET_TYPES:
+        raise ValueError(f"[targets.{name}].type must be one of {sorted(TARGET_TYPES)}, not {t!r}")
+    need = {"power_automate": ("url",), "chatgpt": ("trigger_id", "token"), "webhook": ("url",)}[t]
+    missing = [k for k in need if not spec.get(k)]
+    if missing:
+        raise ValueError(f"[targets.{name}] ({t}) needs {missing}")
+
+
+def platform_of(spec: dict[str, Any]) -> str:
+    return str(spec.get("platform") or PLATFORM_OF.get(spec.get("type", ""), "unknown"))
+
+
+class TargetWaker(Waker):
+    def __init__(self, name: str, spec: dict[str, Any], retries: int = 3, backoff_s: float = 2.0):
+        validate_target(name, spec)
+        self.name = name
+        self.spec = spec
+        self.retries = retries
+        self.backoff_s = backoff_s
+
+    async def fire(self, ctx: WakeContext) -> dict[str, Any]:
+        t = self.spec["type"]
+        if t == "webhook":
+            rep = await WebhookWaker(self.spec, self.retries, self.backoff_s, f"[targets.{self.name}]").fire(ctx)
+            return {**rep, "target": self.name}
+        if t == "power_automate":
+            return await self._power_automate(ctx)
+        return await self._chatgpt(ctx)
+
+    async def _power_automate(self, ctx: WakeContext) -> dict[str, Any]:
+        p = ctx.parked
+        url = expand_env(self.spec["url"])
+        if not url:
+            raise RuntimeError(f"[targets.{self.name}].url expands to empty")
+        payload = {
+            "event": "taskparking.wake",
+            "park_id": p.id,
+            "outcome": ctx.outcome,
+            "label": p.label or "",
+            "message": ctx.prompt,
+            "user": p.user_id,
+            "email": p.user_email or "",
+            "tenant": p.tenant,
+            "sent_at": time.time(),
+        }
+        res = await post_json(url, payload, retries=self.retries, backoff_s=self.backoff_s)
+        report: dict[str, Any] = {"waker": "power_automate", "target": self.name, "status": res.status,
+                                  "attempts": res.attempts}
+        if isinstance(res.body, dict):
+            conv = res.body.get("conversationId") or res.body.get("ConversationId") or res.body.get("conversation_id")
+            if conv:
+                report["conversation_id"] = str(conv)[:200]
+            link = res.body.get("conversation_url")
+            if isinstance(link, str) and link.startswith("https://"):
+                report["wake_link"] = link
+        return report
+
+    async def _chatgpt(self, ctx: WakeContext) -> dict[str, Any]:
+        p = ctx.parked
+        token = require_secret(self.spec["token"], f"[targets.{self.name}].token")
+        trigger = str(expand_env(self.spec["trigger_id"]))
+        if not trigger.replace("_", "").isalnum():
+            raise RuntimeError(f"[targets.{self.name}].trigger_id {trigger!r} doesn't look like agtch_...")
+        base = str(self.spec.get("api_base") or CHATGPT_API).rstrip("/")
+        body: dict[str, Any] = {"input": ctx.prompt}
+        if self.spec.get("conversation", "park") == "park":
+            body["conversation_key"] = f"taskparking-{p.id}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            # Same key for retries of the same event; a later event (another outcome) gets a new one.
+            "Idempotency-Key": f"taskparking-{p.id}-{ctx.outcome}",
+        }
+        res = await post_json(f"{base}/v1/workspace_agents/{trigger}/trigger", body, headers,
+                              retries=self.retries, backoff_s=self.backoff_s)
+        report: dict[str, Any] = {"waker": "chatgpt", "target": self.name, "status": res.status,
+                                  "attempts": res.attempts}
+        if isinstance(res.body, dict):
+            link = res.body.get("conversation_url")
+            if isinstance(link, str) and link.startswith("https://"):
+                report["wake_link"] = link
+            if res.body.get("agent_trigger_run_id"):
+                report["run_id"] = str(res.body["agent_trigger_run_id"])[:100]
+        return report

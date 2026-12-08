@@ -1,0 +1,25 @@
+[project]
+name = "taskparking-workspace"
+version = "0.0.0"
+description = "Workspace root for TaskParking (core) and taskparking-server (helper library)."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "taskparking",
+    "taskparking-server",
+]
+
+[tool.uv.sources]
+taskparking = { workspace = true }
+taskparking-server = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["packages/taskparking/tests", "packages/taskparking-server/tests"]

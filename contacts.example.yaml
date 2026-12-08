@@ -1,0 +1,24 @@
+# TaskParking contacts. Point [notify].contacts_file at a copy of this file.
+# One method per entry. Parks name contact ids (or group ids) in `notify`;
+# unknown ids are rejected. Addresses may use ${VAR} (expanded when sending).
+#
+# Methods TaskParking sends itself: log, desktop, slack (incoming-webhook URL),
+# webhook (signed POST). Anything else (email, teams, sms, ...) needs a
+# [notify.routes.<method>] in config.toml: an MCP tool or a webhook.
+
+contacts:
+  - id: alex-desktop
+    name: Alex
+    method: desktop
+  # - id: alex-email
+  #   name: Alex
+  #   method: email
+  #   address: alex@example.com
+  # - id: research-slack
+  #   name: Research team
+  #   method: slack
+  #   address: ${SLACK_RESEARCH_WEBHOOK}
+
+groups:
+  # Overrides the built-in `me` (a desktop toast) everywhere `me` is used.
+  me: [alex-desktop]
