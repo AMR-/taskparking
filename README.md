@@ -21,7 +21,7 @@ fastmcp-events.
 | [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md) | decide who hears about parks and how: the contacts file, desktop / Slack / webhook, and email or Teams through a route |
 | [docs/MCP_SPEC.md](docs/MCP_SPEC.md) | how TaskParking relates to the official MCP spec (Tasks, Events): what it shares, what it adds, where it differs |
 | [docs/HOSTED.md](docs/HOSTED.md) | host it for cloud agents and teams: sign-in (API tokens, Entra ID / OIDC), Copilot Studio and ChatGPT connectors, automatic resume, laptop relay, Postgres |
-| [docs/USAGE.md](docs/USAGE.md) | understand parks and handoffs, see every tool, walk through each scenario, or make your own MCP server TaskParking-compatible |
+| [docs/USAGE.md](docs/USAGE.md) | understand parks and handoffs, walk through examples, or check [current limits](docs/USAGE.md#11-current-limits) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | run the test suite and the smoke tests with real agents, and write new tests |
 
 ## The problem
@@ -162,21 +162,6 @@ CONTRIBUTING.md                running and writing tests
 taskparking.example.toml       annotated config (same as `taskparking config example`)
 contacts.example.yaml          annotated contacts file (same as `taskparking contacts example`)
 ```
-
-## What's not in v0.2
-
-- **Proxy re-export.** Tasks-only servers are reached through the generic
-  `call(server, tool, args)` tool rather than under their own tool names.
-- **Live-session wakes.** Pushing the wake into a Claude Code session that
-  is still open (Channels) or an OpenCode session (MCP Events). Today the
-  command waker resumes the session headlessly instead.
-- **Sending email itself.** Email, Teams and SMS go through a route you
-  configure (an MCP tool or a webhook such as a Power Automate flow).
-- **Relays polling laptop-only services.** A hosted instance's laptop
-  relay handles wakes and toasts; slow services only a laptop can reach
-  stay with the local TaskParking.
-- **An admin UI** for hosted tenants (settings are files per company), and
-  a SQLite → Postgres migration tool.
 
 ## Credits
 
