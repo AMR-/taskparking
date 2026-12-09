@@ -1,4 +1,4 @@
-"""Regression tests for the pre-release code review (H = high, M = medium)."""
+"""Regression tests: one per bug found and fixed."""
 
 import asyncio
 import sys
@@ -12,7 +12,7 @@ from taskparking.ipc import IpcClient
 from taskparking.store import Store
 
 
-# H1: frames above asyncio's 64 KiB default line limit
+# frames above asyncio's 64 KiB default line limit
 async def test_ipc_handles_large_results(cfg, clock, registry, handoff, origin, tmp_path):
     cfg.daemon.tick_seconds = 0.05
     d = Daemon(cfg=cfg, store=Store(tmp_path / "p.sqlite"), clock=clock, wakers=registry)
@@ -30,7 +30,7 @@ async def test_ipc_handles_large_results(cfg, clock, registry, handoff, origin, 
     await asyncio.wait_for(runner, timeout=5)
 
 
-# H2: shutdown must not hang while a front holds its connection open
+# shutdown must not hang while a front holds its connection open
 async def test_shutdown_with_connected_front(cfg, clock, registry, tmp_path):
     cfg.daemon.tick_seconds = 0.05
     d = Daemon(cfg=cfg, store=Store(tmp_path / "p.sqlite"), clock=clock, wakers=registry)
@@ -46,7 +46,7 @@ async def test_shutdown_with_connected_front(cfg, clock, registry, tmp_path):
     await ctl.close()
 
 
-# H5: origin fields end up as argv of the resume command
+# origin fields end up as argv of the resume command
 @pytest.mark.parametrize("sid", ["--dangerously-skip-permissions", "-x", "a b", "a;b", "x" * 200, "../etc"])
 def test_clean_origin_rejects_bad_session_ids(sid):
     with pytest.raises(ValueError):
@@ -68,7 +68,7 @@ async def test_park_rejects_injected_session_id(make_daemon, handoff):
                      origin={"agent": "claude", "session_id": "--dangerously-skip-permissions"})
 
 
-# H6: a configured ${VAR} secret that expands to empty must fail closed
+# a configured ${VAR} secret that expands to empty must fail closed
 async def test_receiver_refuses_to_start_without_secret(cfg, make_daemon, monkeypatch):
     monkeypatch.delenv("TP_TEST_SECRET", raising=False)
     cfg.webhook_receiver = WebhookReceiverConfig(enabled=True, port=0, secret="${TP_TEST_SECRET}")
@@ -77,7 +77,7 @@ async def test_receiver_refuses_to_start_without_secret(cfg, make_daemon, monkey
         await d.webhooks.start()
 
 
-# H8: input_required parks keep their upstream connection alive
+# input_required parks keep their upstream connection alive
 def test_active_for_upstream_counts_input_required():
     s = Store(":memory:")
     from taskparking.models import Parked
@@ -88,7 +88,7 @@ def test_active_for_upstream_counts_input_required():
     assert s.active_for_upstream("u") == 2
 
 
-# M1: a crash between claim and finish must not strand a park in `waking`
+# a crash between claim and finish must not strand a park in `waking`
 async def test_recover_stuck_waking(make_daemon, handoff, origin):
     d = make_daemon()
     out = await d.park(handoff, {"kind": "timer", "in_seconds": 1}, origin=origin)
@@ -97,7 +97,7 @@ async def test_recover_stuck_waking(make_daemon, handoff, origin):
     assert d.store.get(out["parked_id"]).status == models.WAKE_FAILED
 
 
-# M2: retry-wake lands on the intended outcome, not one guessed from result is None
+# retry-wake lands on the intended outcome, not one guessed from result is None
 async def test_retry_wake_uses_recorded_outcome(make_daemon, registry, handoff, origin):
     from taskparking.wakers.fake import FakeWaker
 
@@ -112,7 +112,7 @@ async def test_retry_wake_uses_recorded_outcome(make_daemon, registry, handoff, 
     assert d.store.get(out["parked_id"]).status == models.DONE    # used to become `failed`
 
 
-# M7: nothing secret-looking in what the model sees
+# nothing secret-looking in what the model sees
 def test_redaction_strips_query_and_token_args():
     spec = UpstreamSpec(name="x", url="https://mcp.example.com/mcp?api_key=SEKRIT#frag")
     assert spec.redacted()["url"] == "https://mcp.example.com/mcp"
@@ -123,7 +123,7 @@ def test_redaction_strips_query_and_token_args():
     assert "8000" in args and "ghp_" not in " ".join(args)
 
 
-# M12: expiry applies to every active status, not just polled ones
+# expiry applies to every active status, not just polled ones
 async def test_blocked_auth_park_still_expires(make_daemon, clock, fake_waker, handoff, origin):
     d = make_daemon()
     out = await d.park(handoff, {"kind": "webhook"}, origin=origin, expires_in_hours=1)
@@ -133,7 +133,7 @@ async def test_blocked_auth_park_still_expires(make_daemon, clock, fake_waker, h
     assert d.store.get(out["parked_id"]).status == models.EXPIRED
 
 
-# M11: id collisions are retried, not surfaced
+# id collisions are retried, not surfaced
 def test_insert_retries_on_id_collision():
     from taskparking.models import Parked
 
@@ -145,7 +145,7 @@ def test_insert_retries_on_id_collision():
     assert b.id != "P-same" and s.get(b.id) is not None
 
 
-# H4: untrusted text never becomes script source in the desktop notifier
+# untrusted text never becomes script source in the desktop notifier
 async def test_notify_passes_body_as_data(monkeypatch):
     from taskparking.wakers import notify
 
@@ -173,7 +173,7 @@ async def test_notify_passes_body_as_data(monkeypatch):
             assert captured["env"]["TP_BODY"] == evil
 
 
-# H9: discovery reads what the docs and smoke scripts use
+# discovery reads what the docs and smoke scripts use
 def test_discovery_codex_home_and_project_opencode(tmp_path, monkeypatch):
     from taskparking.discovery import discover_all, discover_codex
 

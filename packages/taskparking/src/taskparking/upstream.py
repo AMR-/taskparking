@@ -11,7 +11,7 @@ Upstream process management:
   5. Secrets by reference: ${VAR} in env/headers is expanded from the
      daemon's environment at connection time and never persisted.
 
-FastMCP 4 API notes (verify on first run):
+FastMCP 4 API used:
   - fastmcp.Client(transport_or_server, mode="auto") negotiates 2026-07-28 so
     Tasks work; older FastMCP had no `mode` kwarg, so we fall back.
   - fastmcp.client.transports.StdioTransport(command, args, env, cwd)

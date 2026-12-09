@@ -432,7 +432,7 @@ From a terminal: `uv run taskparking answer P-… '{"seed_ok": {"proceed": true}
 The model parks on that timer with a note saying "ask oracle again for
 Lisbon on <date>". On that morning the waker fires and the resumed agent
 asks again. (To test without waiting days, see
-[TESTING.md](TESTING.md#making-time-fast).)
+[CONTRIBUTING.md](../CONTRIBUTING.md#making-time-fast).)
 
 ### F. Waiting on a CI job (webhook)
 

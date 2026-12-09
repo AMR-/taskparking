@@ -5,9 +5,9 @@ megamen32/agent-resume (MIT, https://github.com/megamen32/agent-resume):
   - Codex: ~/.codex/state_5.sqlite (table `threads`) or ~/.codex/session_index.jsonl
   - OpenCode: `session` table in ~/.local/share/opencode/*.db
   - Claude Code: filename stems in ~/.claude/projects/<encoded-cwd>/*.jsonl
-Column names below are best guesses from that README and public issues;
-each query is wrapped so a schema change degrades to "unknown session",
-never a crash.  VERIFY on your machine with `taskparking whoami`.
+Schemas change between versions, so each query is wrapped: a mismatch
+degrades to "unknown session", never a crash. `taskparking whoami` shows
+what was found.
 
 Precedence: explicit session arg > env var > newest session for cwd.
 """
@@ -50,7 +50,7 @@ def detect_agent(env: dict[str, str] | None = None) -> str:
         if re.search(rf"(^|[/\s]){agent}(\s|$)", parent):
             return agent
     # Env markers next. CODEX_HOME / OPENCODE_CONFIG are user settings that may be exported in any
-    # shell, so they don't count. VERIFY: the variables each agent actually sets for its MCP servers.
+    # shell, so they don't count.
     user_settings = {"CODEX_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"}
     if any(k.startswith("CODEX_") and k not in user_settings for k in env):
         return CODEX
@@ -61,7 +61,6 @@ def detect_agent(env: dict[str, str] | None = None) -> str:
 
 def _encode_claude_cwd(cwd: str) -> str:
     # Claude Code names the project dir by replacing path separators and dots with '-'.
-    # VERIFY against ~/.claude/projects on your machine.
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 

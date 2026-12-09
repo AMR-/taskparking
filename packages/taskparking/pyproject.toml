@@ -6,7 +6,6 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-    # Pin an exact FastMCP 4.x once you've run the suite against it; see root README.
     "fastmcp>=4,<5",
     "fastmcp-tasks>=4,<5",
     # MCP Events (event parks, the relay's event stream). Experimental upstream ("may change in any

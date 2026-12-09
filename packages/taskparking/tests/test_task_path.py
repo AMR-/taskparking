@@ -1,7 +1,7 @@
 """`call` path: a Tasks-only upstream (fastmcp-tasks), parked by the daemon. Needs fastmcp + fastmcp-tasks.
 
-VERIFY on first run: that FastMCP's in-memory transport negotiates the 2026-07-28 protocol so
-Tasks work without a subprocess. If not, point this test at a Streamable HTTP server instead."""
+Relies on FastMCP's in-memory transport negotiating the 2026-07-28 protocol, so Tasks work
+without a subprocess."""
 
 import asyncio
 

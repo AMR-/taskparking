@@ -59,7 +59,7 @@ so it can reach `delay-server` after the agent has quit.
   in the project config. Codex loads a project config only for trusted
   folders: open `codex` in the folder once and accept the prompt.
 - *OpenCode:* edits allowed, `cat`/`ls` allowed, other shell commands ask.
-  The v2 rule format is marked `VERIFY` in `setup.py`; if a resume stops
+  The v2 action names may differ between versions (see `setup.py`); if a resume stops
   at a permission prompt, adjust it there.
 
 These are deliberately loose for a throwaway test folder. Don't copy them
@@ -67,8 +67,7 @@ into a real project without tightening them.
 
 ## Using a kit
 
-See [docs/TESTING.md, steps 5–9](../../docs/TESTING.md#5-create-the-test-agent-3-min-per-agent)
-for the full sequence. In short:
+In short:
 
 1. Start the delay server: `uv run python examples/delay_server/server.py`.
 2. Open the agent in its kit folder and check `parking_status`.

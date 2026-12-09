@@ -155,7 +155,7 @@ def write_opencode(d: Path, delay_url: str, force: bool, major: int, style: str 
     cfg: dict = {"$schema": "https://opencode.ai/config.json"}
     if major >= 2:
         cfg["mcp"] = {"servers": entries}
-        # v2: ordered rules, last match wins. VERIFY the action names against `opencode --help`/docs.
+        # v2: ordered rules, last match wins. Action names may differ between OpenCode versions.
         cfg["permissions"] = [
             {"action": "edit", "resource": "*", "effect": "allow"},
             {"action": "shell", "resource": "cat *", "effect": "allow"},

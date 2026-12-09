@@ -311,7 +311,7 @@ def build_app(daemon: "Daemon", cfg: Config, tokens: TokenStore | None = None, w
         mcp = build_mcp(daemon, cfg, tokens)
         mcp_app = mcp.http_app(path=cfg.hosted.mcp_path, stateless_http=cfg.hosted.stateless_http)
         routes.append(Mount("", app=mcp_app))  # last: /mcp, /.well-known/*, /auth/* (FastMCP's own paths)
-        # FastMCP's session manager must start with the app (its http_app exposes .lifespan; VERIFY)
+        # FastMCP's session manager must start with the app (its http_app exposes .lifespan)
         lifespan = getattr(mcp_app, "lifespan", None) or mcp_app.router.lifespan_context
     return Starlette(routes=routes, lifespan=lifespan)
 

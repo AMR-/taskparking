@@ -22,17 +22,7 @@ fastmcp-events.
 | [docs/MCP_SPEC.md](docs/MCP_SPEC.md) | how TaskParking relates to the official MCP spec (Tasks, Events): what it shares, what it adds, where it differs |
 | [docs/HOSTED.md](docs/HOSTED.md) | host it for cloud agents and teams: sign-in (API tokens, Entra ID / OIDC), Copilot Studio and ChatGPT connectors, automatic resume, laptop relay, Postgres |
 | [docs/USAGE.md](docs/USAGE.md) | understand parks and handoffs, see every tool, walk through each scenario, or make your own MCP server TaskParking-compatible |
-| [docs/TESTING.md](docs/TESTING.md) | test it for the first time: start at [Your first test run](docs/TESTING.md#your-first-test-run-start-here), a ten-step ordered checklist. Also covers the suite, smoke tests and agent scenarios |
-
-> **Status: v0.2, first run pending.** Everything that doesn't need
-> FastMCP is tested, including the hosted HTTP routes served by uvicorn:
-> 187 tests pass without FastMCP installed. The FastMCP-backed
-> tests (including the hosted MCP endpoint and its sign-in), Postgres, the
-> smoke scripts and the Copilot Studio / ChatGPT integrations have not yet
-> run against live installs. Every place an external API shape was assumed
-> is marked `VERIFY`; [docs/TESTING.md](docs/TESTING.md#first-run-what-to-expect)
-> and [docs/HOSTED.md §12](docs/HOSTED.md#12-first-run-what-to-verify) list
-> them.
+| [CONTRIBUTING.md](CONTRIBUTING.md) | run the test suite and the smoke tests with real agents, and write new tests |
 
 ## The problem
 
@@ -126,7 +116,7 @@ least one agent CLI. Native Linux, macOS and WSL2 are supported. Full details in
 ```bash
 git clone <your-repo-url> taskparking && cd taskparking
 uv sync                                   # installs both packages + test deps
-uv run pytest -q                          # should pass; see TESTING.md if not
+uv run pytest -q                          # should pass; see CONTRIBUTING.md if not
 
 # Register with Claude Code (user scope, so every project sees it)
 claude mcp add --scope user taskparking -- uv --directory "$PWD" run taskparking serve
@@ -167,7 +157,8 @@ examples/
   agents/                      setup.py: one-command test agents for Claude Code, Codex, OpenCode
   hosted/check_hosted.py       exercise a hosted instance the way a cloud agent would
 deploy/hosted/                 Dockerfile, starting config, Caddyfile for a hosted instance
-docs/                          INTEGRATING · DEPLOYMENT · NOTIFICATIONS · HOSTED · USAGE · SERVER_CONVENTION · TESTING
+docs/                          INTEGRATING · DEPLOYMENT · NOTIFICATIONS · HOSTED · USAGE · SERVER_CONVENTION · MCP_SPEC
+CONTRIBUTING.md                running and writing tests
 taskparking.example.toml       annotated config (same as `taskparking config example`)
 contacts.example.yaml          annotated contacts file (same as `taskparking contacts example`)
 ```

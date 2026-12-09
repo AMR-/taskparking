@@ -9,10 +9,8 @@
 Our own routes (/api/rpc, /relay/*) are outside FastMCP's auth middleware and
 accept API tokens only; see hosted.py.
 
-VERIFY against the FastMCP version you install (written for FastMCP 4.x docs,
-2026-12): import paths of TokenVerifier/AccessToken, TokenVerifier.__init__
-arguments, MultiAuth(server=, verifiers=), AzureProvider / OIDCProxy /
-RemoteAuthProvider arguments. docs/HOSTED.md "First run" walks through it.
+Written for FastMCP 4.x: TokenVerifier/AccessToken, MultiAuth(server=, verifiers=),
+AzureProvider / OIDCProxy / RemoteAuthProvider. test_hosted_mcp.py exercises it.
 """
 
 from __future__ import annotations

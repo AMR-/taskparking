@@ -210,7 +210,7 @@ without your CLAUDE.md files.
 
 Start it by making it the main agent for a project, with
 `"agent": "parker"` in `.claude/settings.local.json`, or for one session
-with `claude --agent parker` (`VERIFY` the flag with `claude --help`; the
+with `claude --agent parker` (check the flag with `claude --help`; the
 settings key is documented). For automatic resumes, use the settings key,
 so the headless `claude --print --resume` run that TaskParking starts runs
 as the same agent.
@@ -255,7 +255,7 @@ codex = 'codex exec --profile parker -C {cwd} resume {session} {prompt}'
 codex_no_session = 'codex exec --profile parker -C {cwd} resume --last {prompt}'
 ```
 
-(`VERIFY` the flag position with `codex exec --help` on your version.)
+(Check the flag position with `codex exec --help` on your version.)
 Note that TaskParking's daemon discovers servers from your main
 `config.toml` and project files, not from profile files. A server defined
 only in the profile is fine for `taskparking` itself; servers you *park
@@ -304,7 +304,7 @@ it: park the work with a handoff note and stop.
 `mode: primary` makes it an agent you switch to (Tab in the TUI), not a
 helper other agents call. The front matter shown is the v1 format; on v2,
 permissions are ordered rules in `opencode.json` (see
-[DEPLOYMENT.md §4.3](DEPLOYMENT.md#43-opencode)). `VERIFY` both against
+[DEPLOYMENT.md §4.3](DEPLOYMENT.md#43-opencode)). Check both against
 your version's agent docs.
 
 Start it: `opencode`, then Tab to `parker`, or `opencode --agent parker`.

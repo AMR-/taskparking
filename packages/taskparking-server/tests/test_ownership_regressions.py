@@ -1,4 +1,4 @@
-"""H7: a live same-host owner never loses its ticket, and a process that lost one can't finish it.
+"""A live same-host owner never loses its ticket, and a process that lost one can't finish it.
 No fastmcp needed: Parkable is given a stand-in for the FastMCP object."""
 
 import os

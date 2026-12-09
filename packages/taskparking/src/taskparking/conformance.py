@@ -1,4 +1,4 @@
-"""`taskparking check-server`: verify a server against docs/SERVER_CONVENTION.md (v1.1).
+"""`taskparking check-server`: check a server against docs/SERVER_CONVENTION.md.
 
 Checks at level 0 are optional features (v1.1 `continuation`): they count toward
 pass/fail when you ask for them, but not toward the conformance level.

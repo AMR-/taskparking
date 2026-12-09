@@ -21,7 +21,6 @@ Defined in [targets.<name>] (main config, shared) or tenants/<t>/wakers.toml
 Request shapes follow the vendors' docs as of 2026-12 (ChatGPT Workspace Agents API:
 POST /v1/workspace_agents/{agtch_id}/trigger, {"input", "conversation_key"}, Idempotency-Key,
 202 {"conversation_url"}; Power Automate HTTP trigger -> Copilot Studio "Execute Agent").
-VERIFY on first use (docs/HOSTED.md §12, H6-H7).
 
 The message every target receives is the wake prompt: the park id, the outcome,
 the start of the handoff note, an UNTRUSTED preview of the result, and the

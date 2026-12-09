@@ -27,7 +27,6 @@ It is the same daemon as the local profile, with `[hosted] enabled = true`.
 - [9. Security](#9-security)
 - [10. Storage and several instances](#10-storage-and-several-instances)
 - [11. Operations](#11-operations)
-- [12. First run: what to verify](#12-first-run-what-to-verify)
 
 ## 1. How it fits together
 
@@ -465,7 +464,7 @@ dsn = "${TASKPARKING_PG_DSN}"     # postgresql://taskparking:...@db:5432/taskpar
 ```
 
 Install with `uv sync --package taskparking --extra postgres`. Tables are
-created on first start; v0.1 SQLite stores migrate in place, but there's no
+created on first start; stores from older versions migrate in place, but there's no
 SQLite → Postgres copy tool yet (start fresh, or finish old parks first).
 
 With several instances: every instance runs the watcher; compare-and-swap
@@ -473,8 +472,8 @@ transitions keep each park to exactly one wake. Keep `stateless_http = true`.
 FastMCP's OAuth proxy keeps client registrations and tokens in its own
 storage (an encrypted disk store by default), which is per instance; for
 several instances with `oidc`, configure FastMCP's `client_storage` to a
-shared backend, or run one instance with OAuth (VERIFY against FastMCP's
-docs for your version).
+shared backend, or run one instance with OAuth (see FastMCP's docs for
+your version).
 
 ## 11. Operations
 
@@ -487,24 +486,3 @@ docs for your version).
 | retry a failed wake | `taskparking retry-wake P-…` |
 | logs | stderr (container / journal), `TASKPARKING_LOG=DEBUG` for more |
 | backup | the SQLite file (`parked.sqlite`, with `-wal`) or your Postgres backups, plus `tokens.json`, `tenants/`, config |
-
-## 12. First run: what to verify
-
-These parts are written against vendor documentation (December 2026) but
-couldn't be exercised where they were written. [TESTING.md, part 2](TESTING.md#part-2-v02-features)
-walks through each.
-
-| # | what | how you'll know |
-|---|---|---|
-| H1 | FastMCP 4 auth glue: our token verifier, `get_access_token().claims` in tools, `MultiAuth(server=, verifiers=)` | `test_hosted_mcp.py` passes; `parking_status` shows your user |
-| H2 | Our routes mounted next to FastMCP's app (`Mount("")`) and FastMCP's lifespan | `/healthz` and `/mcp` both answer on one port |
-| H3 | `AzureProvider` / `OIDCProxy` arguments and the Entra flow | sign-in from Copilot Studio "Dynamic discovery" or the MCP Inspector |
-| H4 | Copilot Studio API-key auth with `Bearer tp_…` | the wizard connects; tools list |
-| H5 | ChatGPT connector OAuth | ChatGPT connects; `parking_status` shows your Entra user |
-| H6 | Power Automate flow → Execute Agent, and the response's `conversationId` | the agent runs with the wake message |
-| H7 | ChatGPT trigger API body, `Idempotency-Key`, `conversation_url` | a run appears; the park's `wake_link` is set |
-| H8 | Postgres store (psycopg 3) | `TASKPARKING_TEST_PG_DSN=... uv run pytest -k store` |
-| H9 | Dockerfile (`uv sync --package taskparking --extra postgres`) | the image builds and `/healthz` answers |
-| H10 | Several instances + OAuth client storage | only if you run more than one instance |
-| H11 | fastmcp-events on the hosted connector: `EventsExtension` added to the FastMCP app, a reader calling `get_access_token()`, push over our `stateless_http` setting | `test_hosted_mcp.py::test_relay_job_events_are_signed_in_and_scoped` passes; `taskparking relay` logs "listening for taskparking.relay_job events" |
-| H12 | The relay's FastMCP client: `Client(url, auth=<token>, extensions=[EventsClientExtension()])` and `subscribe_events` | queue a wake; the relay claims it within seconds, not at the next sweep |

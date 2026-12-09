@@ -3,7 +3,7 @@
 This guide covers installing TaskParking, wiring it into each agent, running
 the daemon, configuring wakers and the inbound webhook receiver, and fixing
 things when they go wrong. For what the tools do, see [USAGE.md](USAGE.md).
-For tests, see [TESTING.md](TESTING.md).
+For tests, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 - [1. What gets installed](#1-what-gets-installed)
 - [2. Prerequisites](#2-prerequisites)
@@ -488,7 +488,7 @@ If the daemon can't start or authenticate to an upstream, the park moves
 to **`blocked_auth`**, the notify waker fires once, and polling stops. Fix
 the credentials (or start the server once interactively so it can log in),
 then `taskparking cancel <id>` and re-park. Automatic retry from
-`blocked_auth` isn't in v0.1.
+`blocked_auth` isn't supported yet.
 
 ## 8. Wakers
 
@@ -698,7 +698,7 @@ Run these in order. Each one checks something the next depends on.
 
 ```bash
 uv run taskparking --version                 # package installed
-uv run pytest -q                             # tier-1 tests (TESTING.md)
+uv run pytest -q                             # the test suite (CONTRIBUTING.md)
 uv run taskparking status                    # daemon reachable? (start one with `discover` if not)
 uv run taskparking discover                  # upstreams visible?
 uv run taskparking whoami                    # run inside an agent's shell tool to see detection
@@ -722,7 +722,7 @@ sleep 8 && uv run taskparking list
 
 You should get a desktop notification and a `done` park in the list.
 After that, try the agent walkthroughs in [USAGE.md](USAGE.md#walkthroughs)
-and the smoke tests in [TESTING.md](TESTING.md#tier-2-smoke-tests-with-real-agents).
+and the smoke tests in [CONTRIBUTING.md](../CONTRIBUTING.md#smoke-tests-with-real-agents).
 
 ## 11. Files, logs and state
 
