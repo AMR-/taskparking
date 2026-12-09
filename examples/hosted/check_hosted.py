@@ -1,15 +1,17 @@
 """Exercise a hosted TaskParking's MCP endpoint the way a cloud agent would.
 
-    uv run python examples/hosted/check_hosted.py https://tp.example.com/mcp tp_ALICE... [tp_BOB...]
+    uv run python examples/hosted/check_hosted.py https://tp.example.com/mcp [tp_ALICE... [tp_BOB...]]
 
 Signs in with an API token, shows who you are, parks a webhook park,
 completes it through its webhook_url, resumes it, and (with a second token)
 checks that the other user can't see it. Exits non-zero on the first problem.
+If you omit the token, the script prompts for it without echoing your input.
 """
 
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import sys
 import urllib.request
@@ -67,6 +69,9 @@ async def main(url: str, token: str, other: str | None) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
+    if not 2 <= len(sys.argv) <= 4:
         raise SystemExit(__doc__)
-    asyncio.run(main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
+    token = sys.argv[2] if len(sys.argv) >= 3 else getpass.getpass("TaskParking API token: ")
+    if not token:
+        raise SystemExit("A TaskParking API token is required.")
+    asyncio.run(main(sys.argv[1], token, sys.argv[3] if len(sys.argv) > 3 else None))

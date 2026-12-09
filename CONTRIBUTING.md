@@ -4,6 +4,18 @@ TaskParking is about waiting for hours or days, but its tests run in
 seconds. This page covers running them, the smoke tests with real agents,
 and writing new tests.
 
+## Testing paths
+
+- **Just installed?** Run the [local install check](docs/DEPLOYMENT.md#10-verify-the-install)
+  to verify the daemon and a timer park without an agent.
+- **Testing a change?** Run the [automated suite](#running-the-tests),
+  with PostgreSQL if you're working on hosted storage.
+- **Testing an agent?** Run the [real-agent smoke tests](#smoke-tests-with-real-agents).
+  To check when an agent chooses to park and how it resumes, use the
+  [agent scenarios](examples/agent_guide/README.md#running-a-scenario).
+- **Testing hosted?** Use the [hosted MCP check](examples/hosted/check_hosted.py)
+  for sign-in, webhook completion, and user isolation with two test tokens.
+
 ## Running the tests
 
 ```bash

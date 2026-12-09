@@ -1,0 +1,9 @@
+# Try the hosted MCP endpoint on this machine without exposing it to the network.
+[hosted]
+enabled = true
+host = "127.0.0.1"
+port = 8000
+auth = "tokens"
+
+[notify]
+default = ["log"]

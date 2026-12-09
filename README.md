@@ -13,6 +13,71 @@ agents) and laptops share one instance with sign-in.
 MIT licensed. Python ≥ 3.11. Built on FastMCP 4, fastmcp-tasks and
 fastmcp-events.
 
+- **Start using TaskParking:** [Hosted](#hosted) or [on a laptop](#on-a-laptop).
+- **Test TaskParking thoroughly:** [Choose a testing path](CONTRIBUTING.md#testing-paths).
+
+## Quick start (about five minutes)
+
+From a checkout with Python ≥ 3.11 and [uv](https://docs.astral.sh/uv/), run
+`uv sync`. Then choose one of the paths below. Neither requires running
+the test suite.
+
+### Hosted
+
+For a shared instance, [start the daemon on your server](docs/HOSTED.md#2-run-it),
+[put it behind HTTPS](docs/HOSTED.md#3-tls-and-the-public-url), then connect
+[cloud agents](docs/HOSTED.md#8-connect-cloud-agents) or
+[laptop agents](docs/HOSTED.md#7-laptops-remote-front-and-relay).
+
+To try hosted mode without deploying, run this demo from the checkout.
+It listens only on `127.0.0.1` and keeps its parks and tokens separate
+from your laptop setup:
+
+```bash
+(
+  export TASKPARKING_HOME="$HOME/.taskparking-hosted-demo"
+  export TASKPARKING_CONFIG="$PWD/deploy/hosted/loopback.toml"
+  uv run taskparking token create --user demo &&
+    uv run taskparking daemon --foreground
+)
+```
+
+Leave it running. In another terminal, from the checkout, run the check
+and paste the printed API token when prompted:
+
+```bash
+uv run python examples/hosted/check_hosted.py http://127.0.0.1:8000/mcp
+```
+
+The check signs in, completes a webhook park, and retrieves the result.
+It prints `OK` on success. Stop the demo with Ctrl+C in the daemon terminal.
+
+### On a laptop
+
+On Linux, macOS or WSL2, run `uv run python examples/check_install.py`
+to try TaskParking without an agent. It creates a five-second timer park
+and verifies the result.
+
+To try it with Claude Code, register TaskParking and the example slow
+coworker server from the checkout:
+
+```bash
+claude mcp add --scope user taskparking -- uv --directory "$PWD" run taskparking serve
+claude mcp add --scope user hello-long-running-task-agent -- uv --directory "$PWD" run python "$PWD/examples/hello_long_running_task_agent/server.py"
+```
+
+In Claude Code, ask:
+
+> Use hello-long-running-task-agent to ask how deploys work. Start it with
+> start_ask_expert and park it with TaskParking.
+
+`uv run taskparking list` shows the park ID. About two minutes later, a
+desktop notification should arrive. Say “resume P-…” with that ID in any
+session with TaskParking connected. See [integration guides for other agents](docs/INTEGRATING.md)
+and [more walkthroughs](docs/USAGE.md#walkthroughs).
+
+## Guides
+
 | Guide | Read it when you want to… |
 |---|---|
 | [docs/INTEGRATING.md](docs/INTEGRATING.md) | add TaskParking to your own Claude Code / Codex / OpenCode setup: the server, the `taskparking` skill (or instructions), wake options, team sharing |
@@ -107,38 +172,6 @@ with no tokens spent on the server side.
   `cancel_ticket`), so every host can use it, with or without TaskParking.
   It never depends on the core.
 
-## Quick start (about five minutes)
-
-Prerequisites: Python ≥ 3.11, [uv](https://docs.astral.sh/uv/) (it keeps
-everything in a `.venv/` inside the checkout; nothing machine-wide), and at
-least one agent CLI. Native Linux, macOS and WSL2 are supported. Full details in [DEPLOYMENT.md](docs/DEPLOYMENT.md).
-
-```bash
-git clone <your-repo-url> taskparking && cd taskparking
-uv sync                                   # installs both packages + test deps
-uv run pytest -q                          # should pass; see CONTRIBUTING.md if not
-
-# Register with Claude Code (user scope, so every project sees it)
-claude mcp add --scope user taskparking -- uv --directory "$PWD" run taskparking serve
-
-# Register the reference "slow coworker" server so there's something to park on
-claude mcp add --scope user hello-long-running-task-agent -- uv --directory "$PWD" run python "$PWD/examples/hello_long_running_task_agent/server.py"
-
-# Check the daemon and what it can see (the first command auto-starts it)
-uv run taskparking discover
-uv run taskparking status
-```
-
-Then, in Claude Code, ask:
-
-> Use hello-long-running-task-agent to ask how deploys work. It will take a while, so
-> start it with start_ask_expert and park it with TaskParking.
-
-You should see a `P-…` park appear in `uv run taskparking list`, a desktop
-notification about two minutes later, and then you can say "resume P-…" in
-any session. The full walkthrough, including the other three agents and
-the automatic headless resume, is in [USAGE.md](docs/USAGE.md#walkthroughs).
-
 ## Repository layout
 
 ```
@@ -147,6 +180,7 @@ packages/taskparking/          core: front, daemon, watcher, store, discovery, w
   tests/                       tier-1 tests (pytest, seconds, fake clock)
 packages/taskparking-server/   helper library for MCP server authors (no dependency on core)
 examples/
+  check_install.py             verify a local install with a timer park, no agent needed
   slow_experiment/             Tasks-only server; deterministic results; input_required + failure variants
   hello_long_running_task_agent/             reference TaskParking-compatible server (tickets); AUTH_REQUIRED=1 variant
   oracle/                      plain server whose answers aren't available until a date (timer parks)

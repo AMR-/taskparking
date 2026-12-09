@@ -694,35 +694,22 @@ Without the receiver, or from the same machine:
 
 ## 10. Verify the install
 
-Run these in order. Each one checks something the next depends on.
+From the checkout, after `uv sync`, run the local install check. It needs no agent:
 
 ```bash
-uv run taskparking --version                 # package installed
-uv run pytest -q                             # the test suite (CONTRIBUTING.md)
-uv run taskparking status                    # daemon reachable? (start one with `discover` if not)
-uv run taskparking discover                  # upstreams visible?
-uv run taskparking whoami                    # run inside an agent's shell tool to see detection
+uv run python examples/check_install.py
 ```
 
-Then do a timer park end to end without any agent:
+The script starts the daemon if needed and auto-start is enabled, creates
+a five-second timer park, then reconnects to check the result. It prints
+`PASS` with the park ID when the park is `done`. Notifications go to your
+configured contacts (a desktop toast by default); if you see `PASS` but no
+toast, run the `taskparking notifications` command the script prints.
+Add `--no-notify` to check only the daemon and timer.
 
-```bash
-uv run python - <<'EOF'
-import asyncio
-from taskparking.config import load_config
-from taskparking.daemon import connect
-async def main():
-    c = await connect(load_config())
-    note = "## Original request\ntest\n## Blocked on\ntimer\n## What to do per outcome\nnothing\n## How to verify\nn/a"
-    print(await c.call("park", handoff=note, wait_on={"kind": "timer", "in_seconds": 5}, origin={"agent": "unknown"}, waker="notify"))
-asyncio.run(main())
-EOF
-sleep 8 && uv run taskparking list
-```
-
-You should get a desktop notification and a `done` park in the list.
-After that, try the agent walkthroughs in [USAGE.md](USAGE.md#walkthroughs)
-and the smoke tests in [CONTRIBUTING.md](../CONTRIBUTING.md#smoke-tests-with-real-agents).
+To try it with an agent, use the [README quick start](../README.md#quick-start-about-five-minutes).
+For more thorough checks, including the test suite, real-agent smoke tests,
+and the hosted MCP endpoint, see [CONTRIBUTING.md](../CONTRIBUTING.md#testing-paths).
 
 ## 11. Files, logs and state
 
