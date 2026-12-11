@@ -11,6 +11,8 @@ and writing new tests.
 - **Testing a change?** Run the [automated suite](#running-the-tests),
   with PostgreSQL if you're working on hosted storage.
 - **Testing an agent?** Run the [real-agent smoke tests](#smoke-tests-with-real-agents).
+  If Claude Code blocks temporary MCP configs, use the
+  [manual MCP Tasks smoke test](#manual-mcp-tasks-smoke-test).
   To check when an agent chooses to park and how it resumes, use the
   [agent scenarios](examples/agent_guide/README.md#running-a-scenario).
 - **Testing hosted?** Use the [hosted MCP check](examples/hosted/check_hosted.py)
@@ -138,6 +140,10 @@ Before you run them:
   `~/.codex/auth.json`.
 - **Claude Code**: the resumed `claude --print --resume` session reads
   `.mcp.json` from the working directory; the script writes one there.
+  An [exclusive managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#exclusive-control-with-managed-mcpjson)
+  blocks the test's temporary servers. The script reports `[smoke] BLOCKED`
+  and exits nonzero without changing policy or retrying. Use the
+  [manual MCP Tasks smoke test](#manual-mcp-tasks-smoke-test) on that machine.
 - **OpenCode**: its headless flags differ between
   versions. If it parks but never resumes, check `wakes/*.log` and adjust
   `[wakers.command].opencode` (see the comments in `opencode.sh`).
@@ -151,6 +157,53 @@ Expected output on success:
 [smoke] PASS: result recorded:
 {"experiment": "alpha", "seed": 42, "value": 0.…, "duration_s": 90}
 ```
+
+### Manual MCP Tasks smoke test
+
+Use your existing, approved TaskParking MCP registration with a local
+daemon and a working [`command` waker](docs/DEPLOYMENT.md#82-command-resume-the-agents-own-session).
+You start the example server and the first agent session yourself; TaskParking
+still has to resume the agent automatically. Claude does not need its own
+`slow-experiment` registration or any temporary MCP config.
+
+1. From the TaskParking checkout, start the example server and leave it running:
+
+   ```bash
+   uv run python examples/slow_experiment/server.py --http 8701
+   ```
+
+2. In the config used by your local daemon (`uv run taskparking config path`),
+   add this upstream. If it already exists, update it to use the HTTP URL.
+
+   ```toml
+   [upstreams.slow-experiment]
+   url = "http://127.0.0.1:8701/mcp"
+   ```
+
+3. If the daemon is already running, stop it with `uv run taskparking stop`
+   from the checkout. Then start it in a separate terminal with the Tasks
+   extension preloaded. This works around a startup issue where the first
+   upstream connection can be opened before the extension is registered.
+
+   ```bash
+   uv run python -c 'import fastmcp_tasks; from taskparking.cli import main; raise SystemExit(main())' daemon --foreground
+   ```
+
+4. Use a test project with no old `alpha.result.json`. Allow the resumed agent
+   to write and read that file in the project. Open the agent normally from
+   that folder. Call `parking_status` and confirm `origin.cwd` is the test
+   project and `upstreams` includes `slow-experiment`.
+5. Paste the [two-hop prompt](examples/two_hop/PROMPT.md#prompt) and ask the
+   agent to set `waker` to `command` on `taskparking.call`. It should return
+   `parked: true` and a `P-…` ID. Exit the agent once it hands you the ID;
+   leave the server and daemon running. Don't resume it by hand.
+6. After about 90 seconds from the start of the experiment, plus time for
+   polling and the headless agent run, check the exact park from the checkout
+   with `uv run taskparking resume P-YOUR-ID`. **Pass:** the park has
+   `wait_kind: "task"`, `upstream_server: "slow-experiment"`, and `status: "done"`,
+   and `alpha.result.json` appeared in the test project with the park's JSON
+   result. If the file is missing, check the wake log under `wakes/` in your
+   `TASKPARKING_HOME` (normally `~/.taskparking`).
 
 ## Writing new tests
 

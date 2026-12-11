@@ -71,8 +71,9 @@ uv sync            # creates .venv with both packages (editable) and test deps
 uv run taskparking --version
 ```
 
-Then use `uv --directory /abs/path/to/taskparking run taskparking …` in
-agent configs, so the command works from any directory.
+Then use `uv --project /abs/path/to/taskparking run taskparking …` in
+agent configs. `--project` selects the checkout's Python environment without
+changing the agent's working directory, which TaskParking uses for discovery.
 
 ### 3.1a What uv installs, and where
 
@@ -109,7 +110,7 @@ instead of letting uv pick or download one:
 uv sync --python "$(micromamba run -n myenv which python)"
 ```
 
-At runtime, agents start TaskParking with `uv --directory <checkout> run …`,
+At runtime, agents start TaskParking with `uv --project <checkout> run …`,
 which reuses `.venv` and downloads nothing once `uv sync` has run. If you'd
 rather agents didn't invoke uv at all, point them straight at the
 environment's entry point: `<checkout>/.venv/bin/taskparking serve`.
@@ -151,7 +152,7 @@ registering twice. See §7.
 ### 4.1 Claude Code
 
 ```bash
-claude mcp add --scope user taskparking -- uv --directory /abs/path/to/taskparking run taskparking serve
+claude mcp add --scope user taskparking -- uv --project /abs/path/to/taskparking run taskparking serve
 claude mcp list
 ```
 
@@ -164,7 +165,7 @@ claude mcp list
 With the CLI:
 
 ```bash
-codex mcp add taskparking -- uv --directory /abs/path/to/taskparking run taskparking serve
+codex mcp add taskparking -- uv --project /abs/path/to/taskparking run taskparking serve
 ```
 
 Or in `~/.codex/config.toml` (`$CODEX_HOME/config.toml` if you set
@@ -173,7 +174,7 @@ Or in `~/.codex/config.toml` (`$CODEX_HOME/config.toml` if you set
 ```toml
 [mcp_servers.taskparking]
 command = "uv"
-args = ["--directory", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
+args = ["--project", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
 
 # an HTTP server you park on, e.g. a hosted delay-server
 [mcp_servers.delay-server]
@@ -203,7 +204,7 @@ The older `--full-auto` flag is deprecated in favour of
 With the CLI (add `--global` for every project):
 
 ```bash
-opencode mcp add taskparking -- uv --directory /abs/path/to/taskparking run taskparking serve
+opencode mcp add taskparking -- uv --project /abs/path/to/taskparking run taskparking serve
 opencode mcp add delay-server --url https://delay.example.com/mcp
 ```
 
@@ -218,7 +219,7 @@ Or in `./opencode.json` (project) or `~/.config/opencode/opencode.json`
     "servers": {
       "taskparking": {
         "type": "local",
-        "command": ["uv", "--directory", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
+        "command": ["uv", "--project", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
       },
       "delay-server": { "type": "remote", "url": "https://delay.example.com/mcp", "oauth": false }
     }
@@ -233,7 +234,7 @@ Or in `./opencode.json` (project) or `~/.config/opencode/opencode.json`
   "mcp": {
     "taskparking": {
       "type": "local",
-      "command": ["uv", "--directory", "/abs/path/to/taskparking", "run", "taskparking", "serve"],
+      "command": ["uv", "--project", "/abs/path/to/taskparking", "run", "taskparking", "serve"],
       "enabled": true
     }
   }
@@ -443,11 +444,15 @@ The daemon doesn't see servers passed only on a command line (for example
 own config. If a park names a server the daemon hasn't seen, it re-reads
 these files before giving up, so adding a server doesn't need a restart.
 
-Entries named `taskparking` are ignored. Check what it found with:
+Entries named `taskparking` are ignored. Check what the daemon found from
+the agent's project directory:
 
 ```bash
-uv run taskparking discover      # redacted: env/header *names* only, never values
+uv --project /abs/path/to/taskparking run taskparking discover
 ```
+
+Discovery shows configuration, not connection health. It reports environment
+and header names, not their values.
 
 ### 7.2 Stdio vs HTTP upstreams
 
@@ -762,7 +767,7 @@ rm -rf ~/.taskparking                     # deletes all parks
 |---|---|---|
 | Tool calls fail with "TaskParking daemon unavailable" | auto-start disabled, or the daemon crashed on start | `uv run taskparking daemon --foreground` to see the error; check `daemon.log` |
 | `status` says the daemon isn't running but `discover` works | `status` never auto-starts; `discover` does | expected |
-| "unknown upstream 'x'" on park | server isn't in any host config the daemon reads, or was registered in a different project | `taskparking discover`; add `[upstreams.x]` |
+| "unknown upstream 'x'" on park | server isn't in a config the daemon reads, or TaskParking started in the wrong directory | Check discovery from the agent's project and use `uv --project` in the TaskParking launch command (see §7.1) |
 | Park stuck in `waiting` | upstream unreachable (check `last_error` in `resume`), or the ticket is genuinely pending | `taskparking resume <id>`; `daemon.log` shows backoff messages |
 | Park in `blocked_auth` | daemon couldn't spawn or authenticate to the upstream | §7.4 |
 | Park `done` but the agent never resumed | waker is `notify` (it only notifies), or the command waker failed after its grace period | check the `waker` field; read `wakes/<id>-*.log` |

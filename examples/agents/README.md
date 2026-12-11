@@ -40,7 +40,8 @@ the result as data, follow the note, verify.
 
 **The servers:**
 
-- `taskparking`: the front, run from this checkout with `uv --directory`
+- `taskparking`: the front, launched with `uv --project` so it uses this
+  checkout's Python environment while keeping the kit as its working directory
 - `delay-server`: HTTP, default `http://127.0.0.1:8080/mcp`
 - `hello-long-running-task-agent`: the simulated coworker (stdio)
 
@@ -74,6 +75,12 @@ In short:
 3. Paste a scenario prompt from [`agent_guide/scenarios/`](../agent_guide/scenarios/).
 4. Quit; wait for the wake; resume (or let the command waker do it).
 5. Grade: `uv run python examples/agent_guide/check.py --scenario <name> --work-dir <kit>`.
+
+To check discovery from inside the kit, run
+`uv --project /abs/path/to/taskparking run taskparking discover`. Expect
+`delay-server` and `hello-long-running-task-agent`; TaskParking excludes itself.
+If you already generated a kit that launches TaskParking with `--directory`,
+change that flag to `--project` in the kit's MCP config and reopen the agent.
 
 ## Your own agent
 

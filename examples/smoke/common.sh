@@ -34,7 +34,7 @@ default = ["log"]   # notifications go to the daemon log, not desktop toasts
 EOF
 
 TP_CMD="uv"
-TP_ARGS=(--directory "$REPO_ROOT" run taskparking serve)
+TP_ARGS=(--project "$REPO_ROOT" run taskparking serve)
 EXP_CMD="uv"
 EXP_ARGS=(--directory "$REPO_ROOT" run python "$REPO_ROOT/examples/slow_experiment/server.py")
 

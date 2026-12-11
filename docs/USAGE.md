@@ -404,8 +404,9 @@ shell tool, or call `parking_status`.
 
 `call` waits 20 s inline, the task is still running, so it parks. The
 daemon holds the task handle and polls `tasks/get`. When it completes, the
-waker fires. `examples/two_hop/PROMPT.md` is this exact scenario, and the
-smoke tests run it unattended.
+waker fires. The [smoke tests](../CONTRIBUTING.md#smoke-tests-with-real-agents)
+run this scenario unattended. To use an existing agent setup, follow the
+[manual MCP Tasks smoke test](../CONTRIBUTING.md#manual-mcp-tasks-smoke-test).
 
 On Claude Code ≥ 2.1.304 in an interactive session you could also call
 `slow-experiment.run_experiment` directly and let Claude Code poll the

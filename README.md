@@ -62,7 +62,7 @@ To try it with Claude Code, register TaskParking and the example slow
 coworker server from the checkout:
 
 ```bash
-claude mcp add --scope user taskparking -- uv --directory "$PWD" run taskparking serve
+claude mcp add --scope user taskparking -- uv --project "$PWD" run taskparking serve
 claude mcp add --scope user hello-long-running-task-agent -- uv --directory "$PWD" run python "$PWD/examples/hello_long_running_task_agent/server.py"
 ```
 

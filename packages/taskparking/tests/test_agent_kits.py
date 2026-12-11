@@ -30,6 +30,17 @@ def test_kit_is_discoverable(tmp_path, monkeypatch, agent, extra):
     assert NAMES - {"taskparking"} <= set(found), (agent, sorted(found))
     assert found["delay-server"].url == "http://127.0.0.1:9/mcp"
     assert found["hello-long-running-task-agent"].command == "uv"
+
+    # The front must keep the kit as its cwd so it can discover these project configs.
+    if agent == "claude":
+        args = json.loads((d / ".mcp.json").read_text())["mcpServers"]["taskparking"]["args"]
+    elif agent == "codex":
+        args = tomllib.loads((d / ".codex/config.toml").read_text())["mcp_servers"]["taskparking"]["args"]
+    else:
+        mcp = json.loads((d / "opencode.json").read_text())["mcp"]
+        args = mcp.get("servers", mcp)["taskparking"]["command"][1:]
+    assert args == ["--project", str(ROOT), "run", "taskparking", "serve"]
+
     rules = (d / ("CLAUDE.md" if agent == "claude" else "AGENTS.md")).read_text()
     assert "## The rule" in rules and "<!--" not in rules
     assert (d / ".git").exists()

@@ -66,9 +66,9 @@ register it at **user scope**, so every project gets it:
 ```bash
 TP=/abs/path/to/taskparking
 
-claude mcp add --scope user taskparking -- uv --directory $TP run taskparking serve
-codex mcp add taskparking -- uv --directory $TP run taskparking serve
-opencode mcp add --global taskparking -- uv --directory $TP run taskparking serve
+claude mcp add --scope user taskparking -- uv --project "$TP" run taskparking serve
+codex mcp add taskparking -- uv --project "$TP" run taskparking serve
+opencode mcp add --global taskparking -- uv --project "$TP" run taskparking serve
 ```
 
 Per-agent file formats, if you'd rather edit config by hand:
@@ -192,7 +192,7 @@ description: Works on tasks that wait on slow things (tickets, experiments, huma
 mcpServers:
   - name: taskparking
     command: uv
-    args: ["--directory", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
+    args: ["--project", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
   - delay-server            # a server you've already registered, by name
 skills:
   - taskparking             # preloaded into this agent: full text, not just the description
@@ -234,7 +234,7 @@ approval_policy = "never"
 # TaskParking only in this profile
 [mcp_servers.taskparking]
 command = "uv"
-args = ["--directory", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
+args = ["--project", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
 ```
 
 Skills are shared by all profiles (install as in Option A); a profile can
@@ -274,7 +274,7 @@ everyone, then switch them on for the one agent:
   "mcp": {
     "taskparking": {
       "type": "local",
-      "command": ["uv", "--directory", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
+      "command": ["uv", "--project", "/abs/path/to/taskparking", "run", "taskparking", "serve"]
     }
   },
   "tools": { "taskparking*": false }
@@ -343,7 +343,9 @@ servers with your agent as usual (`claude mcp add …`). Two things matter:
   your agents do (user config, plus the project's `.mcp.json`,
   `.codex/config.toml` or `opencode.json` for parks made there). Servers
   passed only on a command line (`claude --mcp-config file.json`) are
-  invisible to it. Check with `uv --directory $TP run taskparking discover`.
+  invisible to it. From the agent's project directory, check with
+  `uv --project "$TP" run taskparking discover`. `--directory` would
+  switch to the TaskParking checkout and miss project-scoped servers.
 - **They should be TaskParking-compatible**, meaning they hand out tickets
   that survive restarts. Servers built with `taskparking-server` are.
   Third-party servers that only speak MCP Tasks work through `call`.

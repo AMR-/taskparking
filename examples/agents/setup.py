@@ -47,7 +47,8 @@ AGENTS = ("claude", "codex", "opencode")
 def servers(delay_url: str) -> dict:
     """The three MCP servers every kit gets, in a neutral shape."""
     return {
-        "taskparking": {"command": "uv", "args": ["--directory", str(REPO), "run", "taskparking", "serve"]},
+        # Keep the kit as cwd so TaskParking can discover its project-scoped upstreams.
+        "taskparking": {"command": "uv", "args": ["--project", str(REPO), "run", "taskparking", "serve"]},
         "delay-server": {"url": delay_url},
         "hello-long-running-task-agent": {"command": "uv", "args": ["--directory", str(REPO), "run", "python", str(HELLO)]},
     }
