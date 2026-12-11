@@ -11,6 +11,7 @@ TaskParking. It has three parts.
 | [`skill/taskparking-handoff/SKILL.md`](skill/taskparking-handoff/SKILL.md) | a "write a handoff note" skill, for any agent that supports skills |
 | [`TASKPARKING.md`](TASKPARKING.md) | drop-in rules for an agent: when to park, how to write the note, what to do on resume. Add it to `CLAUDE.md` / `AGENTS.md` / a skill. |
 | [`scenarios/`](scenarios/) | prompts that exercise each behavior against [`delay-server`](../delay_server/) |
+| [`run_claude.sh`](run_claude.sh) | sends a scenario prompt to Claude Code using your existing test project and its settings |
 | [`check.py`](check.py) | reads the TaskParking store after a scenario and reports whether the agent did the right thing |
 
 ## Setup
@@ -31,18 +32,37 @@ To use a hosted delay-server instead, pass `--delay-url https://…/mcp` to
 
 ## Running a scenario
 
-Each file in `scenarios/` is a prompt plus the expected behavior. Give the
-prompt to your agent, let it stop, wait for the wake, then run the checker:
+Each scenario file has a **Prompt** to give the agent and an **Expected**
+section describing what to observe. For Claude Code, run from the TaskParking
+checkout with the delay server running and your kit already set up:
 
 ```bash
-uv run python examples/agent_guide/check.py --scenario ticket_park --since 10m
+bash examples/agent_guide/run_claude.sh short_inline
+```
+
+The launcher opens Claude in `~/tp-agent-claude` and submits only the
+prompt. Pass a different kit directory after the scenario name if needed.
+Set `CLAUDE_BIN` to use your usual wrapper, and add `--print` before the
+scenario name for a headless first turn. It uses your existing MCP
+registration and permissions. For Codex or OpenCode, paste the **Prompt**
+section in the agent's kit.
+
+For scenarios that park, note the park ID(s), exit the agent, and wait
+for the wake. `command` resumes automatically; `notify` means you resume
+by hand. `short_inline` should answer immediately without parking. Read
+any scenario-specific setup before launching, then run the checker:
+
+```bash
+uv run python examples/agent_guide/check.py --scenario short_inline --since 1m
 ```
 
 The checker reads `~/.taskparking/parked.sqlite` (or `TASKPARKING_HOME`) and
 checks the things a human would: was exactly one park created, of the right
 kind, with a note that has all sections and no secrets, with a sensible
-poll interval, and did it complete and get woken once. Use
-`--work-dir` to also check the artifact the scenario asked for.
+poll interval, and did it complete and get woken once. Run one scenario
+at a time and set `--since` to cover just that run, so older parks are
+not counted. Use `--work-dir` to also check the artifact the scenario
+asked for.
 
 ## The scenarios
 
@@ -62,7 +82,8 @@ the first three cover 90% of real use.
 ## Using this as an eval
 
 `check.py --json` prints a machine-readable report per scenario. Combine it
-with a headless agent run (see `examples/smoke/` for the flags per agent)
-to score prompt or skill changes over time. The delay-server side costs
+with a headless agent run (`run_claude.sh --print` for Claude Code, or see
+`examples/smoke/` for the other agents' flags) to score prompt or skill
+changes over time. The delay-server side costs
 nothing, so you can run the set on every change to your agent
 instructions.

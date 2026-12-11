@@ -5,11 +5,10 @@
 ## Setup
 
 After the agent parks and stops, cancel the delay on the server side so the
-park ends `failed`:
+park ends `failed`. Use the `T-…` ticket ID returned by `start_delay`
+(or saved in the handoff), not the `P-…` park ID:
 
 ```bash
-# get the ticket id from the park's check_args
-uv run taskparking list --status waiting
 # cancel it on the delay-server (any MCP client; here with the FastMCP CLI client)
 uv run python -c "
 import asyncio, sys
