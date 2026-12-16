@@ -37,6 +37,7 @@ import logging
 import secrets
 import socket
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -125,28 +126,88 @@ def check_callback(url: str | None, secret: str | None, policy: CallbackPolicy) 
         raise CallbackRejected("callback_url points at a private or local address")
 
 
-def _resolve(host: str, port: int, policy: CallbackPolicy) -> str:
+def _public_ip(addr: str) -> bool:
+    ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_global and not (
+        ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False)
+        or getattr(ip, "sixtofour", None) or str(ip) == "168.63.129.16"
+    )
+
+
+def _resolve(host: str, port: int, policy: CallbackPolicy, *, strict_dns: bool = False) -> str:
     """One address to connect to, refusing non-global ones (checked at send time, so DNS
     rebinding between start and finish doesn't help)."""
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    for info in infos:
-        addr = info[4][0]
-        if policy.allow_private or ipaddress.ip_address(addr.split("%", 1)[0]).is_global:
+    addresses = [info[4][0] for info in infos]
+    if strict_dns and any(not _public_ip(addr) for addr in addresses):
+        raise CallbackRejected("destination has a non-public DNS address")
+    for addr in addresses:
+        if policy.allow_private or _public_ip(addr):
             return addr
     raise CallbackRejected(f"{host} resolves only to private or local addresses")
 
 
-def _post_once(url: str, body: bytes, headers: dict[str, str], policy: CallbackPolicy) -> int:
+def _public_parts(url: str, allowed_hosts: tuple[str, ...]):
+    try:
+        if not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url) or "\\" in url:
+            raise ValueError
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                or parts.password is not None or "#" in url or "%" in parts.netloc or parts.port == 0):
+            raise ValueError
+    except ValueError:
+        raise CallbackRejected("destination must be an absolute HTTPS URL without credentials or a fragment") from None
+    host = parts.hostname
+    if allowed_hosts and host.rstrip(".") not in allowed_hosts:
+        raise CallbackRejected("destination host is not allowed")
+    return parts
+
+
+def validate_public_https(url: str, allowed_hosts: tuple[str, ...] = ()) -> None:
+    """Validate a stored destination, including every resolved address."""
+    parts = _public_parts(url, allowed_hosts)
+    _resolve(parts.hostname, parts.port or 443, STRICT, strict_dns=True)
+
+
+def post_public_https(url: str, body: bytes, headers: dict[str, str], *,
+                      allowed_hosts: tuple[str, ...] = (), timeout: float = 5.0) -> int:
+    """POST once, pinning the checked DNS answer and retaining the original TLS name."""
+    return _post_once(url, body, headers, CallbackPolicy(timeout_s=timeout),
+                      public_hosts=allowed_hosts)
+
+
+def _post_once(url: str, body: bytes, headers: dict[str, str], policy: CallbackPolicy, *,
+               public_hosts: tuple[str, ...] | None = None) -> int:
     """POST to the validated address with the original Host and TLS server name. No redirects."""
-    parts = urlsplit(url)
+    # Reuse the returned address directly rather than doing a second DNS lookup.
+    parts = urlsplit(url) if public_hosts is None else _public_parts(url, public_hosts)
     host = parts.hostname or ""
     https = parts.scheme == "https"
     port = parts.port or (443 if https else 80)
-    addr = _resolve(host, port, policy)
-    sock = socket.create_connection((addr, port), timeout=policy.timeout_s)
+    addr = _resolve(host, port, policy, strict_dns=public_hosts is not None)
+    if public_hosts is None:
+        sock = socket.create_connection((addr, port), timeout=policy.timeout_s)
+    else:
+        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.settimeout(policy.timeout_s)
+    timer = None
     try:
+        if public_hosts is not None:
+            sock.connect((addr, port))
         if https:
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host.rstrip("."))
+        if public_hosts is not None:
+            def abort() -> None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+            timer = threading.Timer(policy.timeout_s, abort)
+            timer.daemon = True
+            timer.start()
         conn = http.client.HTTPConnection(host, port, timeout=policy.timeout_s)
         conn.sock = sock
         path = parts.path or "/"
@@ -158,9 +219,12 @@ def _post_once(url: str, body: bytes, headers: dict[str, str], policy: CallbackP
         conn.request("POST", path, body=body, headers={**headers, "Host": host_header,
                                                        "Content-Length": str(len(body))})
         resp = conn.getresponse()
-        resp.read(64 * 1024)
+        if public_hosts is None:
+            resp.read(64 * 1024)
         return resp.status
     finally:
+        if timer is not None:
+            timer.cancel()
         sock.close()
 
 

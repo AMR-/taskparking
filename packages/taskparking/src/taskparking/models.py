@@ -81,6 +81,7 @@ class Parked:
     result: Any = None
     waker: str = "notify"
     woken_at: float | None = None
+    finalized_at: float | None = None  # completion/cancellation time for record retention
     expires_at: float | None = None
     outcome: str | None = None   # intended final status, recorded when the park is claimed for waking
     wake_attempt: str | None = None  # ties an asynchronous wake report to this claim

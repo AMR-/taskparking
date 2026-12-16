@@ -1,12 +1,11 @@
 """Regression tests: one per bug found and fixed."""
 
 import asyncio
-import sys
 
 import pytest
 
 from taskparking import models
-from taskparking.config import Config, MissingSecret, UpstreamSpec, WebhookReceiverConfig, load_config
+from taskparking.config import Config, MissingSecret, UpstreamSpec, WebhookReceiverConfig
 from taskparking.daemon import Daemon, clean_origin
 from taskparking.ipc import IpcClient
 from taskparking.store import Store

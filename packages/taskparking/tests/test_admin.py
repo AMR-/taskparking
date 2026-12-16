@@ -1,0 +1,232 @@
+"""Admin API against the hosted listener, including public-surface isolation."""
+
+import asyncio
+import json
+import logging
+import urllib.error
+import urllib.request
+
+from cryptography.fernet import Fernet
+
+from taskparking import models, stored_targets
+from taskparking.hosted import HostedServer
+from taskparking.identity import _hash
+from taskparking.models import Parked
+
+KEY = "test-admin-credential"
+
+
+async def request(srv, method, path, body=None, token=KEY, **headers):
+    def run():
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(srv.base_url + path, method=method, headers=headers,
+                                     data=json.dumps(body).encode() if body is not None else None)
+        try:
+            response = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.loads(response.read())
+
+    return await asyncio.to_thread(run)
+
+
+def server(make_daemon, cfg, *, mcp=False, enabled=True):
+    cfg.hosted.port = 0
+    cfg.hosted.auth = "tokens"
+    cfg.hosted.admin.enabled = enabled
+    cfg.hosted.admin.token_hash = _hash(KEY)
+    return HostedServer(make_daemon(), cfg, with_mcp=mcp)
+
+
+async def test_admin_disabled_and_untrusted_peer(make_daemon, cfg):
+    srv = server(make_daemon, cfg, enabled=False)
+    await srv.start()
+    try:
+        assert (await request(srv, "GET", "/admin/stats"))[0] == 404
+    finally:
+        await srv.stop()
+
+    cfg.hosted.admin.allow_from = ["192.0.2.0/24"]
+    srv = server(make_daemon, cfg)
+    await srv.start()
+    try:
+        assert (await request(srv, "GET", "/admin/stats", **{"X-Forwarded-For": "192.0.2.1"}))[0] == 404
+        assert (await request(srv, "GET", "/healthz"))[0] == 200
+    finally:
+        await srv.stop()
+
+
+async def test_admin_account_lifecycle(make_daemon, cfg, clock, monkeypatch, caplog):
+    import taskparking.admin as admin
+    import taskparking.watcher as watcher
+
+    caplog.set_level(logging.INFO, logger="taskparking.admin")
+    monkeypatch.setenv("TASKPARKING_ADMIN_TOKEN_HASH", _hash(KEY))
+    monkeypatch.setenv("TASKPARKING_SECRETS_KEY", Fernet.generate_key().decode())
+    sent = []
+
+    def post(url, body, headers, **options):
+        sent.append((url, json.loads(body), headers))
+        return 202
+
+    monkeypatch.setattr(stored_targets, "post_public_https", post)
+    srv = server(make_daemon, cfg, mcp=True)
+    store = srv.daemon.store
+    await srv.start()
+    try:
+        assert (await request(srv, "GET", "/admin/stats", token=None))[0] == 401
+        assert (await request(srv, "GET", "/admin/stats", token="not-authorized"))[0] == 401
+        user = {"tenant": "company", "user_id": "alex", "email": "alex@example.org", "max_open_parks": 3}
+        status, created = await request(srv, "POST", "/admin/users", user)
+        assert status == 201 and created["user"]["status"] == "active"
+        token, token_id = created["token"], created["token_id"]
+        assert (await request(srv, "POST", "/admin/users", user))[0] == 409
+        assert (await request(srv, "POST", "/admin/users", {**user, "user_id": "other"}))[0] == 201
+        assert (await request(srv, "POST", "/admin/users", {**user, "tenant": "another"}))[0] == 201
+        base = "/admin/users/company/alex"
+        assert (await request(srv, "GET", base, token=token))[0] == 401
+        status, account = await request(srv, "GET", base)
+        assert status == 200 and account["tokens"][0]["id"] == token_id and token not in repr(account)
+        assert (await request(srv, "PATCH", base, {"max_open_parks": True}))[0] == 400
+        assert (await request(srv, "PATCH", base, {"status": "suspended", "max_open_parks": None}))[0] == 200
+        assert (await request(srv, "POST", "/api/rpc", {"method": "whoami"}, token))[0] == 403
+        assert (await request(srv, "POST", "/mcp", {}, token))[1] == {"error": "user is suspended"}
+        assert (await request(srv, "PATCH", base, {"status": "active", "email": "new@example.org"}))[0] == 200
+        assert (await request(srv, "POST", "/api/rpc", {"method": "whoami"}, token))[0] == 200
+        status, rotated = await request(srv, "POST", base + "/tokens", {"label": "rotation"})
+        assert status == 201 and rotated["token"] != token
+        assert (await request(srv, "DELETE", "/admin/tokens/" + token_id))[0] == 200
+        assert (await request(srv, "POST", "/relay/jobs/J-old", {}, token))[0] == 403
+        assert (await request(srv, "POST", "/mcp", {}, token))[1] == {"error": "API token has been revoked"}
+        assert (await request(srv, "DELETE", "/admin/tokens/not-found"))[0] == 404
+
+        data = {"kind": "target", "type": "webhook", "spec": {"url": "https://127.0.0.1/x"}}
+        target = base + "/targets/destination"
+        assert (await request(srv, "PUT", target, data))[0] == 400
+        monkeypatch.setattr(stored_targets, "validate_public_https", lambda *_: None)
+        data["spec"]["url"] = "https://example.org/capability"
+        data["secret"] = "signing-key"
+        status, saved = await request(srv, "PUT", target, data)
+        assert status == 201 and saved["target"]["set"] is True
+        assert (await request(srv, "PUT", target, {k: v for k, v in data.items() if k != "secret"}))[0] == 200
+        assert (await request(srv, "POST", target + "/test")) == (200, {"ok": True, "status": 202})
+        assert sent[0][2]["X-TaskParking-Signature"].startswith("sha256=")
+        assert (await request(srv, "PUT", base + "/targets/email", {**data, "kind": "notify_route"}))[0] == 201
+        assert (await request(srv, "POST", base + "/targets/email/test"))[0] == 200
+        assert sent[1][1]["event"] == "taskparking.park.test"
+        assert len((await request(srv, "GET", base + "/targets"))[1]["targets"]) == 2
+        assert (await request(srv, "DELETE", target))[0] == 200
+        assert (await request(srv, "POST", target + "/test"))[0] == 404
+
+        p = Parked(id="event-park", created_at=clock.now(), handoff="test", wait_kind=models.WAIT_EVENT,
+                   tenant="company", user_id="alex", webhook_token="not-in-export", upstream_server="event",
+                   check_tool="finished", check_args={"delivery": "webhook", "webhook_url": "https://example.org/hook"})
+        store.insert(p)
+        store.log_notification(p.id, clock.now(), "done", "log", "log", True)
+        store.enqueue_relay_job("company", "alex", None, p.id, "notify", {}, clock.now())
+        store.touch_relay("company", "alex", "device", clock.now())
+        store.insert(Parked(id="other-park", created_at=clock.now(), handoff="test", wait_kind=models.WAIT_TIMER,
+                            tenant="company", user_id="other"))
+        store.set_fields("other-park", woken_at=clock.now())
+        store.log_notification("other-park", clock.now(), "done", "log", "log", True)
+        status, stats = await request(srv, "GET", "/admin/stats")
+        assert status == 200 and stats == {"users": 3, "open_parks": 2, "wakes_last_24h": 1}
+        status, export = await request(srv, "GET", base + "/export")
+        assert status == 200 and len(export["notifications"]) == len(export["relay_jobs"]) == len(export["relays"]) == 1
+        for secret in (token, _hash(token), rotated["token"], "signing-key", "capability",
+                       "not-in-export", "https://example.org/hook"):
+            assert secret not in repr(export) and secret not in caplog.text
+        seen = []
+
+        async def upstream_client(name):
+            assert name == "event"
+            return object()
+
+        async def unsubscribe(_client, name, args, url):
+            seen.append((name, url))
+
+        monkeypatch.setattr(srv.daemon.upstream, "client", upstream_client)
+        monkeypatch.setattr(watcher.events_adapter, "unsubscribe_webhook", unsubscribe)
+        assert (await request(srv, "DELETE", base))[1]["cancelled_parks"] == 1
+        assert seen == [("finished", "https://example.org/hook")]
+        assert store.get(p.id) is None and store.notifications(p.id) == []
+        assert all(not entries for entries in store.owner_relay_data("company", "alex").values())
+        assert store.get("other-park") and store.notifications("other-park")
+        assert store.get_user("another", "alex") and store.list_api_tokens("another", "alex")
+        assert (await request(srv, "GET", base))[0] == 404
+        assert (await request(srv, "POST", "/api/rpc", {"method": "whoami"}, rotated["token"]))[0] == 401
+        monkeypatch.setattr(admin, "REQUESTS_PER_MINUTE", 0)
+        assert (await request(srv, "GET", "/admin/stats"))[0] == 429
+    finally:
+        await srv.stop()
+
+
+async def test_managed_destinations_work_for_parks_and_are_user_scoped(make_daemon, cfg, clock, handoff, monkeypatch):
+    from fastmcp import Client
+
+    sent = []
+
+    def post(url, body, headers, **options):
+        sent.append((url, json.loads(body)))
+        return 200
+
+    monkeypatch.setattr(stored_targets, "validate_public_https", lambda *_: None)
+    monkeypatch.setattr(stored_targets, "post_public_https", post)
+    srv = server(make_daemon, cfg, mcp=True)
+    await srv.start()
+    try:
+        body = {"tenant": "company", "user_id": "alex", "email": "alex@example.org"}
+        _, owner = await request(srv, "POST", "/admin/users", body)
+        _, other = await request(srv, "POST", "/admin/users", {**body, "user_id": "other"})
+        base = "/admin/users/company/alex/targets/"
+        assert (await request(srv, "PUT", base + "start", {"kind": "target", "type": "webhook",
+                                                         "spec": {"url": "https://wake.example.org"}}))[0] == 201
+        assert (await request(srv, "PUT", base + "alert", {"kind": "notify_route", "type": "webhook",
+                                                         "spec": {"url": "https://notify.example.org"}}))[0] == 201
+        for token, allowed in ((owner["token"], True), (other["token"], False)):
+            async with Client(srv.base_url + "/mcp", auth=token) as client:
+                status = (await client.call_tool("parking_status", {})).data
+                assert ("start" in status["wakers"]) == allowed
+                assert ("alert" in status["notify_routes"]) == allowed
+                assert ("alert" in status["contacts"]) == allowed
+        args = {"handoff": handoff, "wait_on": {"kind": "timer", "in_seconds": 1},
+                "notify": ["alert"], "waker": "start"}
+        code, result = await request(srv, "POST", "/api/rpc", {"method": "park", "params": args}, owner["token"])
+        assert code == 200
+        pid = result["result"]["parked_id"]
+        clock.advance(2)
+        await srv.daemon.tick()
+        await srv.daemon.watcher.drain()
+        assert srv.daemon.store.get(pid).status == models.DONE
+        assert [url for url, _ in sent] == ["https://wake.example.org", "https://notify.example.org"]
+        assert sent[0][1]["parked"]["parked_id"] == sent[1][1]["park_id"] == pid
+    finally:
+        await srv.stop()
+
+
+async def test_suspended_oidc_user_is_forbidden_on_mcp(make_daemon, cfg, monkeypatch):
+    from fastmcp.server.auth.auth import AccessToken, TokenVerifier
+
+    from taskparking import hosted_auth
+
+    class TestOIDC(TokenVerifier):
+        async def verify_token(self, token: str):
+            if token == "oidc-test":
+                return AccessToken(token=token, client_id="test", scopes=[],
+                                   claims={"tid": "company", "oid": "alex"})
+            return None
+
+    monkeypatch.setattr(hosted_auth, "make_oidc_provider", lambda _: TestOIDC())
+    srv = server(make_daemon, cfg, mcp=True)
+    cfg.hosted.auth = "oidc"
+    srv.daemon.store.create_user("company", "alex", None, srv.daemon.clock.now())
+    srv.daemon.store.update_user("company", "alex", status="suspended")
+    await srv.start()
+    try:
+        assert await request(srv, "POST", "/mcp", {}, "oidc-test") == (403, {"error": "user is suspended"})
+    finally:
+        await srv.stop()

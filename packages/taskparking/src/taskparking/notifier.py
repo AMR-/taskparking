@@ -118,7 +118,7 @@ class Notifier:
             return {"event": event, "error": f"{type(e).__name__}: {e}"}
 
     async def _notify(self, p: Parked, event: str) -> dict[str, Any]:
-        settings = self.tenants.get(p.tenant)
+        settings = self.tenants.get(p.tenant, p.user_id)
         if event not in settings.notify_on:
             return {"event": event, "skipped": "event not in [notify].on"}
         ids = p.notify if p.notify is not None else settings.notify_default
@@ -145,7 +145,8 @@ class Notifier:
                 if not record:
                     continue
                 try:
-                    self.store.log_notification(p.id, self.now(), event, cid, contact.method, ok, detail)
+                    self.store.log_notification(p.id, self.now(), event, cid, contact.method, ok, detail,
+                                                require_park=True)
                 except Exception as e:  # noqa: BLE001
                     log.warning("could not record notification for %s: %s", p.id, e)
         if not any(d["ok"] for d in deliveries):
@@ -224,7 +225,7 @@ class Notifier:
             return False, "no relay connected for this user (run `taskparking relay` on the laptop)"
         target = p.origin_machine if p.origin_machine in machines else None
         job = self.store.enqueue_relay_job(p.tenant, p.user_id, target, p.id, "notify",
-                                           {"title": title, "body": body}, now)
+                                           {"title": title, "body": body}, now, require_park=True)
         return True, f"queued for relay ({target or 'any of ' + ', '.join(machines)}) as {job}"
 
     async def _signed_post(self, url: str, payload: dict[str, Any], secret_ref: str | None) -> tuple[bool, str]:
@@ -240,6 +241,17 @@ class Notifier:
         return True, f"HTTP {res.status}"
 
     async def _route(self, route: dict[str, Any], c: Contact, payload: dict[str, Any]) -> tuple[bool, str]:
+        from taskparking.stored_targets import StoredDestination
+
+        stored = route.get("_stored")
+        if isinstance(stored, StoredDestination):
+            spec = stored.spec()
+            body = json.dumps(payload, default=str).encode()
+            headers = {}
+            if secret := spec.get("secret"):
+                headers["X-TaskParking-Signature"] = sign(secret, body)
+            res = await stored.post(spec["url"], None, headers, body=body)
+            return True, f"HTTP {res.status}"
         if "mcp" in route:
             spec = route["mcp"] or {}
             server, tool = spec.get("server"), spec.get("tool")

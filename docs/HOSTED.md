@@ -152,8 +152,11 @@ other people's parks look exactly like missing ones.
 ### 4.1 API tokens (`auth = "tokens"`)
 
 Made with `taskparking token create --user <id> [--tenant <company>] [--email ...]`.
-Stored hashed in `~/.taskparking/tokens.json` (mode 600), re-read on every
-check so revocation is immediate. Used by:
+Stored as SHA-256 hashes in the configured SQLite or Postgres store. Existing
+`~/.taskparking/tokens.json` tokens are imported once per database, without
+changing the file or replacing token IDs. After import, create, list, and
+revoke tokens against the store; editing the old file has no effect. Revoked
+tokens and suspended users get HTTP 403. Used by:
 
 - laptops (`[remote].token`, the relay);
 - Copilot Studio's **API key** authentication (header `Authorization`,
@@ -445,10 +448,11 @@ instructions block so agents behave the same either way.
   only its own local templates, in allowed directories.
 - **Notifications can only reach configured contacts**, and carry pointers,
   not results.
-- **Limits:** `max_open_parks_per_user` (500), request bodies
+- **Limits:** `max_open_parks_per_user` (500 unless overridden per user), request bodies
   (`max_body_bytes`, 1 MB), `wait` capped at 45 s, relay polls at 55 s.
-- **Secrets** stay `${VAR}` references in config; API tokens are stored
-  hashed; `tokens.json` and the home folder are mode 600/700.
+- **Secrets** stay `${VAR}` references in operator-edited config. API tokens
+  are hashed and managed destination credentials are encrypted. Protect the
+  daemon home, any legacy token file, and the secret key separately from backups.
 - **Results are stored in plain text** in the park store. Protect the
   database and its backups; use disk encryption.
 
@@ -466,6 +470,12 @@ dsn = "${TASKPARKING_PG_DSN}"     # postgresql://taskparking:...@db:5432/taskpar
 Install with `uv sync --package taskparking --extra postgres`. Tables are
 created on first start; stores from older versions migrate in place, but there's no
 SQLite → Postgres copy tool yet (start fresh, or finish old parks first).
+
+Set `[store].retention_days` to a positive integer to prune done, failed,
+expired, and cancelled parks and their notification records and park-linked
+relay jobs. The daemon checks on its first tick and then daily. Age is
+measured from finalization (or the wake/creation timestamp on older records).
+Open parks and retryable wake failures are kept. Default `0` keeps everything.
 
 With several instances: every instance runs the watcher; compare-and-swap
 transitions keep each park to exactly one wake. Keep `stateless_http = true`.
@@ -485,4 +495,171 @@ your version).
 | why didn't X hear about P-…? | `taskparking notifications P-…` |
 | retry a failed wake | `taskparking retry-wake P-…` |
 | logs | stderr (container / journal), `TASKPARKING_LOG=DEBUG` for more |
-| backup | the SQLite file (`parked.sqlite`, with `-wal`) or your Postgres backups, plus `tokens.json`, `tenants/`, config |
+| backup | the SQLite database (use a consistent backup) or your Postgres backups, plus `tenants/` and config; store the destination encryption key separately |
+
+## Provisioning accounts with the admin API
+
+The JSON API is off by default. It runs on the hosted listener and is not
+available as an MCP tool. Reach it over loopback or a protected internal
+network (use TLS for remote callers). The public proxy must return 404 for
+`/admin*`; don't publish the backend port. `allow_from` checks the actual
+connecting peer, not `X-Forwarded-For`, and disallowed peers get 404.
+
+Run `uv run taskparking admin-token create` to get an admin token and its
+SHA-256 hash. Keep the token with the internal caller; set only the hash on
+the daemon. Set `[hosted.admin].token_hash` in TOML **or** set
+`TASKPARKING_ADMIN_TOKEN_HASH` in the daemon's environment (the environment
+takes precedence). For managed destination secrets, generate and persist a
+Fernet key in `TASKPARKING_SECRETS_KEY`. Restart the daemon after changing
+configuration or its environment.
+
+```toml
+[hosted.admin]
+enabled = true
+allow_from = ["127.0.0.1/32", "::1/128"]
+```
+
+Send `Authorization: Bearer <admin token>`. Requests are audited without
+logging headers, paths, or bodies; the API limits authenticated requests to
+120 per minute per daemon. These are operator credentials, not user tokens.
+
+- `POST /admin/users` accepts `tenant`, `user_id`, `email`, and optional
+  `max_open_parks` (a non-negative integer, or `null` to inherit the hosted
+  cap). It returns the user, a token ID and the plaintext token once.
+  Duplicate accounts get 409.
+- `GET /admin/users/{tenant}/{user_id}` returns the account, counts, and
+  token metadata. `PATCH` accepts `email`, `max_open_parks` and/or `status`
+  (`active` or `suspended`). Suspension blocks sign-in; it does not cancel
+  already parked work.
+- `POST /admin/users/{tenant}/{user_id}/tokens` issues another token
+  (optional `label`). Rotate by issuing a replacement, switching the client,
+  then calling `DELETE /admin/tokens/{token_id}`.
+- Under `/admin/users/{tenant}/{user_id}`, `GET /targets` lists stored
+  destinations; `PUT /targets/{name}` replaces one, `DELETE /targets/{name}`
+  removes it, and `POST /targets/{name}/test` delivers a synthetic event.
+- `GET /admin/users/{tenant}/{user_id}/export` includes park data, delivery
+  history, relay data, and token and destination metadata. It omits server
+  credentials and park webhook capabilities. Treat handoffs and results as
+  user data, which may contain anything the caller or upstream supplied.
+- `DELETE /admin/users/{tenant}/{user_id}` removes the account, its
+  credentials, all its parks, targets, notification history and relay
+  state. It attempts to cancel active upstream tasks and unsubscribe event
+  parks; if the upstream is unavailable, the subscription lapses at its TTL.
+  Deleting a TaskParking account does not remove access in an external
+  identity provider; manage that separately if you use OIDC.
+- `GET /admin/stats` returns `users`, `open_parks`, and `wakes_last_24h`
+  (parks with a recorded wake in that window).
+
+### Try it on loopback
+
+For a one-command check with no webhook service, run this from the repo root:
+
+```bash
+uv run pytest -q packages/taskparking/tests/test_admin.py packages/taskparking-server/tests/test_public_https.py
+```
+
+These tests start a loopback listener, exercise account and destination
+management, and simulate webhook delivery. They don't make a public webhook call.
+
+#### Try the API with curl
+
+From the repository root, in terminal 1:
+
+```bash
+uv sync
+export TASKPARKING_HOME="$(mktemp -d)"
+export TASKPARKING_CONFIG="$TASKPARKING_HOME/config.toml"
+cp deploy/hosted/loopback.toml "$TASKPARKING_CONFIG"
+cat >> "$TASKPARKING_CONFIG" <<'TOML'
+
+[hosted.admin]
+enabled = true
+allow_from = ["127.0.0.1/32", "::1/128"]
+TOML
+uv run taskparking admin-token create
+read -rsp 'Paste the printed hash (after =): ' TASKPARKING_ADMIN_TOKEN_HASH; printf '\n'
+export TASKPARKING_ADMIN_TOKEN_HASH
+export TASKPARKING_SECRETS_KEY="$(uv run python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+uv run taskparking daemon --foreground
+```
+
+In terminal 2, create and inspect a demo account. These calls don't need a
+webhook:
+
+```bash
+read -rsp 'Paste the admin token from terminal 1: ' ADMIN_TOKEN; printf '\n'
+admin() {
+  curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN") "$@" || return
+  printf '\n'
+}
+BASE=http://127.0.0.1:8000/admin
+USER_URL="$BASE/users/demo/alex"
+admin --json '{"tenant":"demo","user_id":"alex","email":"alex@example.org"}' "$BASE/users"
+admin "$USER_URL"
+```
+
+#### Optional: send a real test wake
+
+Skip this step if you don't already have a receiver. It requires a public
+HTTPS webhook you control that accepts JSON POSTs and responds with 2xx.
+TaskParking intentionally refuses localhost and private-network URLs for
+stored destinations, even when the daemon itself runs on loopback.
+
+```bash
+read -rsp 'Public HTTPS webhook URL: ' WEBHOOK_URL; printf '\n'
+printf '%s' "$WEBHOOK_URL" |
+  jq -Rs '{kind:"target",type:"webhook",spec:{url:.}}' |
+  admin -X PUT --json @- "$USER_URL/targets/on-complete"
+admin -X POST "$USER_URL/targets/on-complete/test"
+```
+
+The test returns `{"ok":true,"status":…}` when the receiver accepts the
+synthetic wake. Check the receiver for the sample message; a 2xx does not
+prove that any downstream work ran.
+
+#### Clean up
+
+```bash
+admin -X DELETE "$USER_URL"
+unset ADMIN_TOKEN WEBHOOK_URL
+```
+
+Stop the foreground daemon with Ctrl+C in terminal 1.
+
+## Stored wake targets and notification routes
+
+Wake targets and routes resolve by name: user-level store entry, tenant-level
+store entry, tenant `wakers.toml`, then main config. `parking_status` exposes
+the merged names, not credentials. A stored notification route can be named
+directly in `notify` or used as a contact method. Existing contact and waker
+files still work.
+
+- `kind: "target"` accepts `type: "webhook"` or `"power_automate"` with
+  `spec: {"url": "https://…"}`. Webhooks optionally accept `secret` for
+  signing. For `type: "chatgpt"`, set `spec.trigger_id`, optionally
+  `spec.conversation` (`"park"` or `"none"`) or `spec.api_base`, and put
+  the access token in the top-level `secret`.
+- `kind: "notify_route"` accepts only `type: "webhook"`, a URL in `spec.url`,
+  and an optional signing `secret`. A stored route does not inherit the
+  daemon's file-configured signing secret.
+- Explicit secrets and URL paths/queries that may contain credentials are
+  encrypted at rest. The API returns `"set": true` when encrypted data is
+  present, never the secret or destination URL. Omit `secret` on updates to
+  retain it for the same kind/type; set `secret: null` to clear it where
+  optional. Pass the desired URL on each update. Store and back up the
+  encryption key securely; losing it makes existing encrypted destinations
+  unusable. Stored values are literal and do not expand environment references.
+- Stored URLs must use HTTPS. TaskParking checks the hostname on save and
+  checks it again at delivery, rejecting any non-public DNS answer (including
+  private, loopback, link-local, and metadata endpoints). Delivery connects
+  directly to the checked address, retains the original TLS name and Host
+  header, ignores proxy environment variables, follows no redirects, and
+  uses a short timeout. These restrictions apply to stored destinations only.
+
+To restrict destinations further, set exact DNS names per destination type;
+an omitted type or an empty list allows any otherwise valid public HTTPS host.
+
+```toml
+[hosted.targets]
+allowed_hosts = { power_automate = [], chatgpt = [], webhook = ["hooks.example.org"] }
+```

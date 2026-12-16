@@ -6,11 +6,14 @@ import hashlib
 import hmac
 import json
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from taskparking.config import expand_env, require_secret
 from taskparking.wakers.base import WakeContext, Waker
 from taskparking.wakers.httppost import post_json
+
+if TYPE_CHECKING:
+    from taskparking.stored_targets import StoredDestination
 
 
 def sign(secret: str, body: bytes) -> str:
@@ -26,14 +29,16 @@ def verify(secret: str, body: bytes, signature: str | None) -> bool:
 class WebhookWaker(Waker):
     name = "webhook"
 
-    def __init__(self, cfg: dict[str, Any], retries: int = 3, backoff_s: float = 2.0, label: str = "[wakers.webhook]"):
+    def __init__(self, cfg: dict[str, Any], retries: int = 3, backoff_s: float = 2.0, label: str = "[wakers.webhook]",
+                 *, stored: StoredDestination | None = None):
         self.cfg = cfg or {}
         self.retries = retries
         self.backoff_s = backoff_s
         self.label = label
+        self.stored = stored
 
     async def fire(self, ctx: WakeContext) -> dict[str, Any]:
-        cfg = expand_env(self.cfg)
+        cfg = self.cfg if self.stored else expand_env(self.cfg)
         url = cfg.get("url")
         if not url:
             raise RuntimeError(f"webhook waker: no url configured in {self.label}")
@@ -46,9 +51,10 @@ class WebhookWaker(Waker):
         }
         body = json.dumps(payload, default=str).encode()
         headers = {}
-        secret = require_secret(self.cfg.get("secret"), self.label)
+        secret = cfg.get("secret") if self.stored else require_secret(self.cfg.get("secret"), self.label)
         if secret:
             headers["X-TaskParking-Signature"] = sign(secret, body)
         # Retries connection errors and 408/429/5xx; any other non-2xx raises (park -> wake_failed).
-        res = await post_json(url, None, headers, body=body, retries=self.retries, backoff_s=self.backoff_s)
+        post = self.stored.post if self.stored else post_json
+        res = await post(url, None, headers, body=body, retries=self.retries, backoff_s=self.backoff_s)
         return {"waker": "webhook", "status": res.status, "attempts": res.attempts}

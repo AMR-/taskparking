@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import stat
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +9,8 @@ import pytest
 from taskparking import models
 from taskparking.config import HostedConfig
 from taskparking.hosted import rpc_dispatch
-from taskparking.identity import Identity, IdentityError, TokenStore, bearer, identity_from_claims
+from taskparking.identity import AccessDenied, Identity, IdentityError, StoredTokens, bearer, identity_from_claims
+from taskparking.store import Store
 
 ALICE = Identity("acme", "alice", email="alice@acme.example", source="token")
 BOB = Identity("acme", "bob", source="token")
@@ -19,25 +18,29 @@ EVE = Identity("evilcorp", "alice", source="token")  # same user id, other compa
 
 
 def test_tokens_hashed_at_rest_and_revocable(tmp_path):
-    ts = TokenStore(tmp_path / "tokens.json")
+    store = Store(tmp_path / "store.sqlite")
+    ts = StoredTokens(store)
     token, rec = ts.create("acme", "alice", email="alice@acme.example", label="laptop")
     assert token.startswith("tp_") and len(token) > 40
-    raw = (tmp_path / "tokens.json").read_text()
-    assert token not in raw and rec.hash in raw
-    if os.name == "posix":
-        assert stat.S_IMODE((tmp_path / "tokens.json").stat().st_mode) == 0o600
+    raw = store._one("SELECT token_hash FROM api_tokens")["token_hash"]
+    assert token != raw and rec.hash == raw
     who = ts.verify(token)
     assert (who.tenant, who.user, who.email, who.source) == ("acme", "alice", "alice@acme.example", "token")
     assert ts.verify(token + "x") is None and ts.verify("") is None and ts.verify("Bearer " + token) is None
     assert "hash" not in ts.list()[0]
-    assert ts.revoke(rec.id) and ts.verify(token) is None and not ts.revoke(rec.id)
+    assert ts.revoke(rec.id) and ts.revoke(rec.id)  # idempotent
+    with pytest.raises(AccessDenied, match="revoked"):
+        ts.verify(token)
+    store.close()
 
 
-def test_token_tenant_rules(tmp_path):
-    ts = TokenStore(tmp_path / "t.json")
+def test_token_tenant_rules():
+    store = Store()
+    ts = StoredTokens(store)
     for bad in ("local", "../x", "", "a b"):
         with pytest.raises(IdentityError):
             ts.create(bad, "u")
+    store.close()
 
 
 def test_bearer_parsing():

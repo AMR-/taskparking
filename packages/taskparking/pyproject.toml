@@ -16,7 +16,12 @@ dependencies = [
     # hosted profile (both also come with FastMCP; listed because TaskParking imports them directly)
     "starlette>=0.40",
     "uvicorn>=0.30",
+    "cryptography>=43",
+    "taskparking-server>=0.2,<0.3",
 ]
+
+[tool.uv.sources]
+taskparking-server = { workspace = true }
 
 [project.optional-dependencies]
 # Postgres park store for hosted deployments ([store] backend = "postgres")

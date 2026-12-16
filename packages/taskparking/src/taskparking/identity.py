@@ -6,24 +6,25 @@ API token (made with `taskparking token create`) or by a sign-in token from
 the company's identity provider (OIDC: Entra ID, Okta, Auth0, ...). Tools
 only ever see and change parks of the caller's own (tenant, user).
 
-API tokens are stored hashed (SHA-256 of a 256-bit random secret) in
-~/.taskparking/tokens.json, mode 600. The plaintext is shown once.
+API tokens are stored hashed (SHA-256 of a 256-bit random secret).
+The plaintext is shown once.
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
-import os
 import re
 import secrets
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from taskparking.models import LOCAL_TENANT, LOCAL_USER
+
+if TYPE_CHECKING:
+    from taskparking.store import Store
 
 # Tenant ids become folder names (tenants/<tenant>/), so keep them path-safe.
 TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -35,6 +36,10 @@ class IdentityError(ValueError):
     """A sign-in token was valid but doesn't map to an allowed identity."""
 
 
+class AccessDenied(IdentityError):
+    """A known credential or account is not permitted to sign in."""
+
+
 @dataclass(frozen=True)
 class Identity:
     tenant: str
@@ -42,6 +47,7 @@ class Identity:
     email: str | None = None
     name: str | None = None
     source: str = "local"  # local | token | oidc | anonymous
+    token_id: str | None = None  # internal; never included in public identity
 
     @property
     def is_local(self) -> bool:
@@ -56,7 +62,7 @@ LOCAL = Identity(LOCAL_TENANT, LOCAL_USER, source="local")
 
 def check_tenant(tenant: str) -> str:
     tenant = str(tenant)
-    if not TENANT_RE.match(tenant):
+    if not TENANT_RE.fullmatch(tenant):
         raise IdentityError(f"invalid tenant id {tenant!r}: letters, digits, . _ - only (max 64)")
     return tenant
 
@@ -83,6 +89,76 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+class StoredTokens:
+    """Hosted API-token service; the legacy file is only an import source."""
+
+    def __init__(self, store: Store, now=time.time):
+        self.store = store
+        self.now = now
+
+    def import_legacy(self, path: Path) -> None:
+        migration = "tokens.json-v1"
+        if self.store.migration_done(migration) or not path.is_file():
+            return
+        records = [TokenRecord(**row) for row in json.loads(path.read_text() or "[]")]
+        with self.store.transaction():
+            if not self.store.claim_migration(migration):
+                return
+            for record in records:
+                # Preserve the old token ID, hash, and display name.
+                self.store.create_user(record.tenant, record.user, record.email, record.created_at)
+                self._insert(record, legacy=True)
+
+    def _insert(self, rec: TokenRecord, *, legacy: bool = False) -> None:
+        self.store.add_api_token(
+            {"id": rec.id, "tenant": rec.tenant, "user_id": rec.user, "token_hash": rec.hash,
+             "label": rec.label, "name": rec.name, "created_at": rec.created_at}, legacy=legacy,
+        )
+
+    def issue(self, tenant: str, user: str, *, name: str | None = None,
+              label: str | None = None) -> tuple[str, TokenRecord]:
+        """Issue for an existing account inside the caller's owner transaction."""
+        token = TOKEN_PREFIX + secrets.token_urlsafe(32)
+        rec = TokenRecord("T-" + secrets.token_hex(16), _hash(token), tenant, user, name=name,
+                          label=label, created_at=self.now())
+        self._insert(rec)
+        return token, rec
+
+    def create(self, tenant: str, user: str, email: str | None = None, name: str | None = None,
+               label: str | None = None) -> tuple[str, TokenRecord]:
+        tenant, user = check_remote_tenant(tenant), check_user(user)
+        with self.store.transaction():
+            self.store.lock_owner(tenant, user)
+            self.store.create_user(tenant, user, email, self.now())
+            if email is not None:
+                self.store.update_user(tenant, user, email=email)
+            return self.issue(tenant, user, name=name, label=label)
+
+    def list(self) -> list[dict[str, Any]]:
+        return [{**{k: v for k, v in row.items() if k != "user_id"}, "user": row["user_id"]}
+                for row in self.store.list_api_tokens()]
+
+    def revoke(self, token_id: str) -> bool:
+        return self.store.revoke_api_token(token_id, self.now())
+
+    def verify(self, token: str | None, *, record_use: bool = True) -> Identity | None:
+        if not token or not token.startswith(TOKEN_PREFIX):
+            return None
+        row = self.store.api_token_by_hash(_hash(token))
+        if row is None:
+            return None
+        if row["revoked_at"] is not None:
+            raise AccessDenied("API token has been revoked")
+        if row["status"] == "suspended":
+            raise AccessDenied("user is suspended")
+        if record_use:
+            now = self.now()
+            if row["last_used_at"] is None or row["last_used_at"] <= now - 60:
+                self.store.touch_api_token(row["id"], now)
+        return Identity(row["tenant"], row["user_id"], email=row["email"], name=row["name"], source="token",
+                        token_id=row["id"])
+
+
 @dataclass
 class TokenRecord:
     id: str
@@ -93,64 +169,6 @@ class TokenRecord:
     name: str | None = None
     label: str | None = None
     created_at: float = field(default_factory=time.time)
-
-
-class TokenStore:
-    """API tokens file. Reads it on every verify (it's small), so `token revoke` takes effect
-    without restarting the daemon."""
-
-    def __init__(self, path: Path):
-        self.path = Path(path)
-
-    def _load(self) -> list[TokenRecord]:
-        if not self.path.exists():
-            return []
-        data = json.loads(self.path.read_text() or "[]")
-        return [TokenRecord(**d) for d in data]
-
-    def _save(self, records: list[TokenRecord]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump([asdict(r) for r in records], f, indent=2)
-        os.replace(tmp, self.path)
-        try:
-            self.path.chmod(0o600)
-        except OSError:
-            pass
-
-    def create(self, tenant: str, user: str, email: str | None = None, name: str | None = None,
-               label: str | None = None) -> tuple[str, TokenRecord]:
-        """Returns (plaintext token, record). The plaintext is not stored."""
-        rec = TokenRecord(id="T-" + secrets.token_hex(4), hash="", tenant=check_remote_tenant(tenant), user=check_user(user),
-                          email=email, name=name, label=label)
-        token = TOKEN_PREFIX + secrets.token_urlsafe(32)
-        rec.hash = _hash(token)
-        records = self._load()
-        records.append(rec)
-        self._save(records)
-        return token, rec
-
-    def list(self) -> list[dict[str, Any]]:
-        return [{k: v for k, v in asdict(r).items() if k != "hash"} for r in self._load()]
-
-    def revoke(self, token_id: str) -> bool:
-        records = self._load()
-        keep = [r for r in records if r.id != token_id]
-        if len(keep) == len(records):
-            return False
-        self._save(keep)
-        return True
-
-    def verify(self, token: str | None) -> Identity | None:
-        if not token or not token.startswith(TOKEN_PREFIX):
-            return None
-        h = _hash(token)
-        for r in self._load():
-            if hmac.compare_digest(r.hash, h):
-                return Identity(r.tenant, r.user, email=r.email, name=r.name, source="token")
-        return None
 
 
 def bearer(header_value: str | None) -> str | None:

@@ -24,13 +24,14 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from typing import TYPE_CHECKING, Any
 
 from taskparking import __version__
 from taskparking.config import Config
 from taskparking.contacts import ContactsError
 from taskparking.handoff import HandoffError
-from taskparking.identity import Identity, IdentityError, TokenStore, bearer, identity_from_claims
+from taskparking.identity import AccessDenied, Identity, IdentityError, StoredTokens, bearer, identity_from_claims
 from taskparking.webhook_receiver import WELL_KNOWN_BODY, WELL_KNOWN_PATH, process_delivery
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -48,10 +49,10 @@ def error_status(e: BaseException) -> tuple[int, str]:
     """Map daemon exceptions to an HTTP status and a message safe to show the caller."""
     if isinstance(e, KeyError):
         return 404, str(e.args[0]) if e.args else "not found"
-    if isinstance(e, (ValueError, HandoffError, ContactsError, TypeError)):
-        return 400, str(e)
     if isinstance(e, IdentityError):
         return 403, str(e)
+    if isinstance(e, (ValueError, HandoffError, ContactsError, TypeError)):
+        return 400, str(e)
     return 500, f"internal error ({type(e).__name__}); see the TaskParking log"
 
 
@@ -82,7 +83,7 @@ async def rpc_dispatch(daemon: "Daemon", identity: Identity, body: Any) -> tuple
 class HostedRoutes:
     """The non-MCP routes, as plain async handlers (testable without FastMCP)."""
 
-    def __init__(self, daemon: "Daemon", cfg: Config, tokens: TokenStore):
+    def __init__(self, daemon: "Daemon", cfg: Config, tokens: StoredTokens):
         self.daemon = daemon
         self.cfg = cfg
         self.tokens = tokens
@@ -185,7 +186,7 @@ class HostedRoutes:
 # -- MCP (FastMCP) --------------------------------------------------------------------
 
 
-def build_mcp(daemon: "Daemon", cfg: Config, tokens: TokenStore) -> Any:
+def build_mcp(daemon: "Daemon", cfg: Config, tokens: StoredTokens) -> Any:
     """The MCP connector. Same tools as the local front, minus local-only bits, scoped to the
     signed-in caller."""
     from fastmcp import FastMCP
@@ -206,7 +207,16 @@ def build_mcp(daemon: "Daemon", cfg: Config, tokens: TokenStore) -> Any:
         if tok is None:
             raise ToolError("not signed in")
         try:
-            return identity_from_claims(getattr(tok, "claims", None) or {}, cfg.hosted)
+            ident = identity_from_claims(getattr(tok, "claims", None) or {}, cfg.hosted)
+            if ident.source == "token":
+                verified = tokens.verify(tok.token, record_use=False)
+                if verified is None:
+                    raise AccessDenied("API token is no longer active")
+                return verified
+            user = daemon.store.get_user(ident.tenant, ident.user)
+            if user and user["status"] == "suspended":
+                raise AccessDenied("user is suspended")
+            return ident
         except IdentityError as e:
             raise ToolError(str(e)) from e
 
@@ -280,9 +290,10 @@ def build_mcp(daemon: "Daemon", cfg: Config, tokens: TokenStore) -> Any:
         out: dict[str, Any] = {"you": ident.public(), "version": __version__,
                                "wakers": ["notify"], "contacts": ["me"]}
         try:
-            settings = daemon.tenants.get(ident.tenant)
+            settings = daemon.tenants.get(ident.tenant, ident.user)
             out["wakers"] += sorted(settings.targets)
             out["contacts"] = settings.contacts.known_ids()
+            out["notify_routes"] = sorted(settings.routes)
         except Exception as e:  # noqa: BLE001
             out["warning"] = f"settings unreadable: {e}"
         out["ticket_upstreams"] = list(cfg.hosted.ticket_upstreams)
@@ -300,20 +311,87 @@ def build_mcp(daemon: "Daemon", cfg: Config, tokens: TokenStore) -> Any:
     return mcp
 
 
-def build_app(daemon: "Daemon", cfg: Config, tokens: TokenStore | None = None, with_mcp: bool = True) -> Any:
-    from starlette.applications import Starlette
-    from starlette.routing import Mount
+class AccountTokenGuard:
+    """Distinguish a known denied API token from an unknown one before MCP auth."""
 
-    tokens = tokens or TokenStore(cfg.tokens_path)
+    def __init__(self, app: Any, *, paths: set[str], tokens: StoredTokens):
+        self.app, self.paths, self.tokens = app, paths, tokens
+
+    async def __call__(self, scope, receive, send) -> None:
+        from starlette.datastructures import Headers
+
+        path = scope.get("path", "").rstrip("/")
+        if scope["type"] == "http" and (path in self.paths or path.startswith("/relay/jobs/")):
+            try:
+                self.tokens.verify(bearer(Headers(scope=scope).get("authorization")), record_use=False)
+            except AccessDenied as exc:
+                await HostedRoutes._json(403, {"error": str(exc)})(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class AuthenticatedAccountGuard:
+    """Runs after MCP's authentication backend, including for OIDC callers."""
+
+    def __init__(self, app: Any, *, daemon: "Daemon", path: str):
+        self.app, self.daemon, self.path = app, daemon, path
+
+    async def __call__(self, scope, receive, send) -> None:
+        from fastmcp.server.dependencies import get_access_token
+
+        if scope["type"] == "http" and scope["path"] == self.path:
+            token = get_access_token()
+            if token is not None:
+                try:
+                    ident = identity_from_claims(getattr(token, "claims", None) or {}, self.daemon.cfg.hosted)
+                except IdentityError as exc:
+                    await HostedRoutes._json(403, {"error": str(exc)})(scope, receive, send)
+                    return
+                user = self.daemon.store.get_user(ident.tenant, ident.user)
+                if user and user["status"] == "suspended":
+                    await HostedRoutes._json(403, {"error": "user is suspended"})(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+def build_app(daemon: "Daemon", cfg: Config, tokens: StoredTokens | None = None, with_mcp: bool = True) -> Any:
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+    from starlette.routing import Mount, Route
+
+    from taskparking.admin import AdminAPI, AdminGate, reply
+
+    middleware = [Middleware(AdminGate, cfg=cfg.hosted.admin)]
+    if tokens is None:
+        tokens = StoredTokens(daemon.store, daemon.clock.now)
+        tokens.import_legacy(cfg.tokens_path)
+    paths = {"/api/rpc", "/relay/jobs"}
+    if with_mcp and "tokens" in cfg.hosted.auth.lower():
+        paths.add(cfg.hosted.mcp_path.rstrip("/"))
+    middleware.append(Middleware(AccountTokenGuard, paths=paths, tokens=tokens))
     routes = HostedRoutes(daemon, cfg, tokens).routes()
+    if cfg.hosted.admin.enabled:
+        # Fail at startup on invalid admin configuration rather than on the first request.
+        AdminGate(None, cfg=cfg.hosted.admin)
+        routes.extend(AdminAPI(daemon).routes())
+
+        async def unknown_admin(request):
+            return reply({"error": "not found"}, 404)
+
+        routes.extend([Route("/admin", unknown_admin), Route("/admin/{rest:path}", unknown_admin)])
     lifespan = None
     if with_mcp:
         mcp = build_mcp(daemon, cfg, tokens)
-        mcp_app = mcp.http_app(path=cfg.hosted.mcp_path, stateless_http=cfg.hosted.stateless_http)
+        mcp_app = mcp.http_app(path=cfg.hosted.mcp_path, stateless_http=cfg.hosted.stateless_http,
+                               middleware=[Middleware(AuthenticatedAccountGuard, daemon=daemon,
+                                                      path=cfg.hosted.mcp_path)])
         routes.append(Mount("", app=mcp_app))  # last: /mcp, /.well-known/*, /auth/* (FastMCP's own paths)
         # FastMCP's session manager must start with the app (its http_app exposes .lifespan)
         lifespan = getattr(mcp_app, "lifespan", None) or mcp_app.router.lifespan_context
-    return Starlette(routes=routes, lifespan=lifespan)
+    async def denied(request, exc):
+        return HostedRoutes._json(403, {"error": str(exc)})
+
+    return Starlette(routes=routes, lifespan=lifespan, middleware=middleware, exception_handlers={AccessDenied: denied})
 
 
 def _server_class() -> Any:
@@ -354,11 +432,19 @@ class HostedServer:
 
     async def start(self) -> None:
         import uvicorn
+        from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
         self.check()
         app = build_app(self.daemon, self.cfg, with_mcp=self.with_mcp)
-        config = uvicorn.Config(app, host=self.cfg.hosted.host, port=self.cfg.hosted.port, lifespan="on",
-                                log_level="warning", proxy_headers=True, access_log=False)
+        proxied = ProxyHeadersMiddleware(app, trusted_hosts=os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1,::1"))
+
+        async def dispatch(scope, receive, send):
+            path = scope.get("path", "")
+            use_proxy = path != "/admin" and not path.startswith("/admin/")
+            await (proxied if use_proxy else app)(scope, receive, send)
+
+        config = uvicorn.Config(dispatch, host=self.cfg.hosted.host, port=self.cfg.hosted.port, lifespan="on",
+                                log_level="warning", proxy_headers=False, access_log=False)
         self._server = _server_class()(config)
         self._task = asyncio.create_task(self._server.serve())
         for _ in range(200):

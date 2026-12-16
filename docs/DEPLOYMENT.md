@@ -723,14 +723,14 @@ Everything lives under `TASKPARKING_HOME` (default `~/.taskparking`):
 | path | what |
 |---|---|
 | `config.toml` | your config (optional) |
-| `parked.sqlite` | all parks: notes, status, results. Back it up if parks matter. |
+| `parked.sqlite` | default store for parks, hosted accounts, hashed API tokens, and managed destinations. Back it up if this data matters. |
 | `daemon.sock` / `daemon.port` | front ↔ daemon socket |
 | `daemon.lock` | single-daemon lock (an OS file lock, released automatically if the daemon dies) |
 | `service.env` | environment for the systemd service, mode 600 (Linux, after `install-service`) |
 | `daemon.log` | daemon log (auto-started); services also log here |
 | `wakes/*.log` | output of each command-waker run |
 | `contacts.yaml` | your contacts, if `[notify].contacts_file` points here ([NOTIFICATIONS.md](NOTIFICATIONS.md)) |
-| `tokens.json` | hosted: API tokens, hashed, mode 600 ([HOSTED.md](HOSTED.md)) |
+| `tokens.json` | optional legacy token file, imported once into the configured store ([HOSTED.md](HOSTED.md)) |
 | `tenants/<id>/` | hosted, several companies: per-company `contacts.yaml` and `wakers.toml` |
 | `relay.log` | laptop relay log (macOS service) |
 

@@ -9,6 +9,7 @@ import sqlite3
 import pytest
 
 from taskparking import models
+from taskparking.identity import AccessDenied, StoredTokens, _hash
 from taskparking.models import Parked
 from taskparking.store import PostgresStore, Store
 
@@ -49,7 +50,7 @@ def store(request, tmp_path):
         if not dsn:
             pytest.skip("set TASKPARKING_TEST_PG_DSN to run the Postgres store tests")
         s = PostgresStore(dsn)
-        for t in ("parked", "notify_log", "relay_jobs", "relays"):
+        for t in ("parked", "notify_log", "relay_jobs", "relays", "targets", "api_tokens", "users", "store_migrations"):
             s._execute(f"DELETE FROM {t}")
     yield s
     s.close()
@@ -102,3 +103,136 @@ def test_store_notifications_and_relay_jobs(store):
     store.touch_relay("acme", "alice", "lap", 5.0)
     store.touch_relay("acme", "alice", "lap", 9.0)
     assert store.relays("acme", "alice", 8.0) == ["lap"] and store.relays("acme", "alice", 10.0) == []
+
+
+def test_accounts_import_usage_and_caps(store, tmp_path, clock):
+    import json
+
+    token = "tp_legacy"
+    legacy = tmp_path / "tokens.json"
+    legacy.write_text(json.dumps([{"id": "T-old", "hash": _hash(token), "tenant": "acme", "user": "alice",
+                                   "email": "alice@example.org", "name": "Alice"}]))
+    original = legacy.read_bytes()
+    tokens = StoredTokens(store, clock.now)
+    tokens.import_legacy(legacy)
+    assert tokens.verify(token).name == "Alice"
+    first = store.list_api_tokens()[0]["last_used_at"]
+    clock.advance(59)
+    assert tokens.verify(token).email == "alice@example.org"
+    assert store.list_api_tokens()[0]["last_used_at"] == first
+    clock.advance(1)
+    tokens.verify(token)
+    assert store.list_api_tokens()[0]["last_used_at"] == first + 60
+    store.update_user("acme", "alice", max_open_parks=1)
+    store.insert_hosted(Parked(id="P-one", created_at=1, handoff="h", wait_kind="timer",
+                               tenant="acme", user_id="alice"), 0)
+    with pytest.raises(ValueError, match="limit of 1"):
+        store.insert_hosted(Parked(id="P-two", created_at=1, handoff="h", wait_kind="timer",
+                                   tenant="acme", user_id="alice"), 99)
+    store.update_user("acme", "alice", status="suspended")
+    with pytest.raises(AccessDenied, match="suspended"):
+        tokens.verify(token)
+    assert tokens.revoke("T-old")
+    tokens.import_legacy(legacy)
+    with pytest.raises(AccessDenied, match="revoked"):
+        tokens.verify(token)
+    store._execute("DELETE FROM api_tokens")
+    store._execute("DELETE FROM users")
+    tokens.import_legacy(legacy)
+    assert tokens.verify(token) is None
+    assert legacy.read_bytes() == original
+
+
+async def test_stored_destinations_scope_encryption_and_delivery(store, cfg, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    import taskparking.stored_targets as managed
+    from taskparking.tenants import Tenants
+    from taskparking.wakers.base import WakeContext
+    from taskparking.wakers.targets import TargetWaker
+
+    monkeypatch.setattr(managed, "validate_public_https", lambda *_: None)
+    monkeypatch.delenv("TASKPARKING_SECRETS_KEY", raising=False)
+    data = {"kind": "target", "type": "webhook", "spec": {"url": "https://example.org/capability"},
+            "secret": "sensitive"}
+    with pytest.raises(ValueError, match="SECRETS_KEY"):
+        await managed.prepare_target(cfg.hosted.targets, "acme", "alice", "run", data, 1)
+    monkeypatch.setenv("TASKPARKING_SECRETS_KEY", Fernet.generate_key().decode())
+    row = await managed.prepare_target(cfg.hosted.targets, "acme", "alice", "run", data, 1)
+    store.put_target(row)
+    tenant = await managed.prepare_target(cfg.hosted.targets, "acme", None, "run",
+                                          {**data, "spec": {"url": "https://example.net"}}, 1)
+    store.put_target(tenant)
+    store.put_target({**tenant, "id": "different", "created_at": 2})
+    assert len(store.list_targets("acme", None)) == 1
+    assert "capability" not in repr(row) and "sensitive" not in repr(row)
+    assert managed.public_target(row)["set"] is True
+    settings = Tenants(cfg, store)
+    assert settings.get("acme", "bob").targets["run"]["_stored"].row["id"] == tenant["id"]
+    assert settings.get("other", "alice").targets == {}
+    sent = []
+
+    def post(url, body, headers, **options):
+        sent.append((url, headers, options))
+        return 202
+
+    monkeypatch.setattr(managed, "post_public_https", post)
+    waker = TargetWaker("run", settings.get("acme", "alice").targets["run"])
+    p = Parked(id="P-1", created_at=1, handoff="", wait_kind="timer", tenant="acme", user_id="alice")
+    assert (await waker.fire(WakeContext(parked=p, outcome="done", prompt="sample")))["status"] == 202
+    assert sent[0][0] == data["spec"]["url"]
+    assert sent[0][1]["X-TaskParking-Signature"].startswith("sha256=")
+
+
+async def test_retention_uses_completion_time_and_sweeps_daily(store, make_daemon, cfg, clock):
+    day = 86_400
+    now = clock.now()
+    daemon = make_daemon(store=store)
+    samples = {
+        "old-done": (models.DONE, now - 2 * day),
+        "old-failed": (models.FAILED, now - 2 * day),
+        "old-expired": (models.EXPIRED, now - 2 * day),
+        "old-cancelled": (models.CANCELLED, now - 2 * day),
+        "recent": (models.DONE, now - 100),
+        "retryable": (models.WAKE_FAILED, now - 2 * day),
+        "open": (models.WAITING, None),
+        "legacy": (models.DONE, None),
+    }
+    for pid, (status, finished) in samples.items():
+        store.insert(Parked(id=pid, created_at=now - 3 * day, finalized_at=finished, handoff="test",
+                            wait_kind=models.WAIT_WEBHOOK, status=status, next_poll_at=now + 10 * day))
+        store.log_notification(pid, now, "done", "log", "log", True)
+    await daemon.tick()
+    assert len(store.list()) == len(samples)  # default keeps everything
+    cfg.store.retention_days = 1
+    await daemon.tick()
+    assert {p.id for p in store.list()} == {"recent", "retryable", "open"}
+    assert not store.notifications("old-done") and store.notifications("recent")
+    clock.advance(day - 1)
+    await daemon.tick()
+    assert store.get("recent") is not None
+    clock.advance(1)
+    await daemon.tick()
+    assert store.get("recent") is None
+
+
+def test_delete_account_does_not_leave_rows_or_accept_stale_token(store, clock):
+    tokens = StoredTokens(store, clock.now)
+    one, _ = tokens.create("company", "alex")
+    other, _ = tokens.create("other-company", "alex")
+    ident = tokens.verify(one)
+    p = Parked(id="p", created_at=clock.now(), handoff="test", wait_kind=models.WAIT_WEBHOOK,
+               tenant=ident.tenant, user_id=ident.user)
+    store.insert_hosted(p, 1, ident.token_id)
+    store.log_notification(p.id, clock.now(), "done", "log", "log", True, require_park=True)
+    assert [park.id for park in store.delete_account(ident.tenant, ident.user)] == [p.id]
+    assert tokens.verify(one) is None and tokens.verify(other) is not None
+    tokens.create(ident.tenant, ident.user)
+    with pytest.raises(AccessDenied):
+        store.insert_hosted(p, 1, ident.token_id)
+    with pytest.raises(AccessDenied):
+        store.touch_relay(ident.tenant, ident.user, "machine", clock.now(), token_id=ident.token_id)
+    store.log_notification(p.id, clock.now(), "done", "log", "log", True, require_park=True)
+    assert not store.notifications(p.id)
+    with pytest.raises(KeyError):
+        store.enqueue_relay_job(ident.tenant, ident.user, None, p.id, "notify", {}, clock.now(), require_park=True)

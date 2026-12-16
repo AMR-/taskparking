@@ -15,7 +15,7 @@ fastmcp = pytest.importorskip("fastmcp")
 from fastmcp import Client  # noqa: E402
 
 from taskparking.hosted import HostedServer  # noqa: E402
-from taskparking.identity import TokenStore  # noqa: E402
+from taskparking.identity import StoredTokens  # noqa: E402
 
 
 @pytest.fixture
@@ -23,10 +23,10 @@ async def hosted(make_daemon, cfg):
     cfg.hosted.enabled = True
     cfg.hosted.port = 0
     cfg.hosted.auth = "tokens"
-    ts = TokenStore(cfg.tokens_path)
+    d = make_daemon()
+    ts = StoredTokens(d.store, d.clock.now)
     alice, _ = ts.create("acme", "alice", email="alice@acme.example")
     bob, _ = ts.create("acme", "bob")
-    d = make_daemon()
     srv = HostedServer(d, cfg, with_mcp=True)
     d.hosted = srv
     await srv.start()

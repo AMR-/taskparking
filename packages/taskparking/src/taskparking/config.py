@@ -171,6 +171,23 @@ class StoreConfig:
 
     backend: str = "sqlite"
     dsn: str | None = None
+    retention_days: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.retention_days) is not int or self.retention_days < 0:
+            raise ValueError("[store].retention_days must be a non-negative integer")
+
+
+@dataclass
+class HostedTargetsConfig:
+    allowed_hosts: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
+class HostedAdminConfig:
+    enabled: bool = False
+    token_hash: str | None = None
+    allow_from: list[str] = field(default_factory=lambda: ["127.0.0.1/32", "::1/128"])
 
 
 @dataclass
@@ -210,6 +227,8 @@ class HostedConfig:
     relay_job_timeout_hours: float = 24.0
     relay_lease_seconds: float = 120.0
     max_body_bytes: int = 1_000_000
+    targets: HostedTargetsConfig = field(default_factory=HostedTargetsConfig)
+    admin: HostedAdminConfig = field(default_factory=HostedAdminConfig)
     # How often the relay's event stream (MCP Events, taskparking.relay_job) checks for new jobs.
     relay_event_poll_ms: int = 5_000
 
@@ -365,6 +384,8 @@ def load_config(path: Path | None = None) -> Config:
         cfg.store = _dc(StoreConfig, raw["store"])
     if "hosted" in raw:
         cfg.hosted = _dc(HostedConfig, raw["hosted"])
+        cfg.hosted.targets = _dc(HostedTargetsConfig, raw["hosted"].get("targets", {}))
+        cfg.hosted.admin = _dc(HostedAdminConfig, raw["hosted"].get("admin", {}))
     if "remote" in raw:
         cfg.remote = _dc(RemoteConfig, raw["remote"])
     if "relay" in raw:

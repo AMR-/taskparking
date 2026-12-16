@@ -39,7 +39,7 @@ def read_relay_jobs(daemon: "Daemon", ident: Identity, machine: str, cursor: str
     if not machine:
         raise ValueError("machine must be a machine id (letters, digits, . _ -)")
     now = daemon.clock.now()
-    daemon.store.touch_relay(ident.tenant, ident.user, machine, now)
+    daemon.store.touch_relay(ident.tenant, ident.user, machine, now, token_id=ident.token_id)
     if cursor is None:
         return [], repr(now)
     try:

@@ -15,6 +15,7 @@ import json
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS parked (
     result TEXT,
     waker TEXT NOT NULL DEFAULT 'notify',
     woken_at {REAL},
+    finalized_at {REAL},
     expires_at {REAL},
     outcome TEXT,
     wake_attempt TEXT,
@@ -97,6 +99,42 @@ CREATE TABLE IF NOT EXISTS relays (
     last_seen {REAL} NOT NULL,
     PRIMARY KEY (tenant, user_id, machine)
 );
+CREATE TABLE IF NOT EXISTS users (
+    tenant TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    email TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    max_open_parks INTEGER CHECK (max_open_parks >= 0),
+    created_at {REAL} NOT NULL,
+    PRIMARY KEY (tenant, user_id)
+);
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    label TEXT,
+    name TEXT,
+    created_at {REAL} NOT NULL,
+    last_used_at {REAL},
+    revoked_at {REAL}
+);
+CREATE INDEX IF NOT EXISTS api_tokens_owner_idx ON api_tokens(tenant, user_id);
+CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS targets (
+    id TEXT PRIMARY KEY,
+    tenant TEXT NOT NULL,
+    user_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('target', 'notify_route')),
+    name TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('power_automate', 'chatgpt', 'webhook')),
+    spec_json TEXT NOT NULL,
+    secret_ciphertext TEXT,
+    created_at {REAL} NOT NULL,
+    CHECK (kind != 'notify_route' OR type = 'webhook')
+);
+CREATE UNIQUE INDEX IF NOT EXISTS targets_scope_idx ON targets (tenant, COALESCE(user_id, ''), name);
+CREATE INDEX IF NOT EXISTS parked_retention_idx ON parked (status, COALESCE(finalized_at, woken_at, created_at));
 """
 
 COLUMNS = [
@@ -105,7 +143,7 @@ COLUMNS = [
     "check_tool", "check_args", "wake_at", "webhook_token", "poll_interval_s",
     "next_poll_at", "attempts", "last_error", "result", "waker", "woken_at",
     "expires_at", "outcome", "tenant", "user_id", "user_email", "label", "notify", "platform",
-    "origin_machine", "wake_link", "webhook_secret", "wake_attempt",
+    "origin_machine", "wake_link", "webhook_secret", "wake_attempt", "finalized_at",
 ]
 
 # Columns added after v0.1's schema; older stores get them with ALTER TABLE on open.
@@ -121,6 +159,7 @@ ADDED_COLUMNS: dict[str, str] = {
     "origin_machine": "TEXT",
     "wake_link": "TEXT",
     "webhook_secret": "TEXT",
+    "finalized_at": "{REAL}",
 }
 
 JSON_COLUMNS = ("check_args", "result", "notify")
@@ -161,7 +200,6 @@ class Store:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._integrity_errors: tuple[type[BaseException], ...] = (sqlite3.IntegrityError,)
         self._conn = self._connect()
         self._init_schema()
 
@@ -182,7 +220,9 @@ class Store:
     def _init_schema(self) -> None:
         ddl = SCHEMA.format(REAL=self.REAL)
         statements = [s.strip() for s in ddl.split(";") if s.strip()]
-        with self._lock:
+        with self.transaction():
+            if self.backend == "postgres":
+                self._one("SELECT pg_advisory_xact_lock(hashtext(?))", ["taskparking-schema"])
             # Create/migrate the parked table first, then indexes that may use migrated columns.
             for s in statements:
                 if s.startswith("CREATE TABLE"):
@@ -190,7 +230,7 @@ class Store:
             cols = self._existing_columns("parked")
             for name, decl in ADDED_COLUMNS.items():
                 if name not in cols:  # stores created by an older version
-                    self._conn.execute(f"ALTER TABLE parked ADD COLUMN {name} {decl}")
+                    self._conn.execute(f"ALTER TABLE parked ADD COLUMN {name} {decl.format(REAL=self.REAL)}")
             for s in statements:
                 if not s.startswith("CREATE TABLE"):
                     self._conn.execute(s)
@@ -210,7 +250,203 @@ class Store:
     def close(self) -> None:
         self._conn.close()
 
+    @contextmanager
+    def transaction(self):
+        """One unit of work on either backend; hold the connection lock to commit."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE" if self.backend == "sqlite" else "BEGIN")
+            try:
+                yield
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def lock_owner(self, tenant: str, user_id: str) -> None:
+        """Serialize owner mutations on shared Postgres; SQLite already locks writes."""
+        if self.backend == "postgres":
+            self._one("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", [tenant, user_id])
+
+    # -- hosted accounts and tokens ----------------------------------------
+
+    def get_user(self, tenant: str, user_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM users WHERE tenant = ? AND user_id = ?", [tenant, user_id])
+        return _row(row) if row is not None else None
+
+    def create_user(self, tenant: str, user_id: str, email: str | None, now: float,
+                    max_open_parks: int | None = None) -> bool:
+        return self._execute(
+            "INSERT INTO users (tenant, user_id, email, max_open_parks, created_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (tenant, user_id) DO NOTHING", [tenant, user_id, email, max_open_parks, now],
+        ).rowcount == 1
+
+    def update_user(self, tenant: str, user_id: str, **fields: Any) -> dict[str, Any] | None:
+        if not fields.keys() <= {"email", "status", "max_open_parks"}:
+            raise ValueError("unknown user fields")
+        if fields:
+            sets = ", ".join(f"{key} = ?" for key in fields)
+            self._execute(f"UPDATE users SET {sets} WHERE tenant = ? AND user_id = ?",
+                          [*fields.values(), tenant, user_id])
+        return self.get_user(tenant, user_id)
+
+    def add_api_token(self, token: dict[str, Any], *, legacy: bool = False) -> bool:
+        sql = ("INSERT INTO api_tokens (id, tenant, user_id, token_hash, label, name, created_at) "
+               "VALUES (?, ?, ?, ?, ?, ?, ?)")
+        if legacy:
+            sql += " ON CONFLICT DO NOTHING"
+        return self._execute(sql, [token[k] for k in ("id", "tenant", "user_id", "token_hash", "label",
+                                                      "name", "created_at")]).rowcount == 1
+
+    def api_token_by_hash(self, token_hash: str) -> dict[str, Any] | None:
+        row = self._one(
+            "SELECT t.id, t.tenant, t.user_id, t.name, t.last_used_at, t.revoked_at, u.email, u.status "
+            "FROM api_tokens t JOIN users u ON u.tenant = t.tenant AND u.user_id = t.user_id "
+            "WHERE t.token_hash = ?", [token_hash],
+        )
+        return _row(row) if row is not None else None
+
+    def touch_api_token(self, token_id: str, now: float) -> None:
+        self._execute(
+            "UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL "
+            "AND (last_used_at IS NULL OR last_used_at <= ?)", [now, token_id, now - 60],
+        )
+
+    def list_api_tokens(self, tenant: str | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
+        sql = ("SELECT t.id, t.tenant, t.user_id, t.name, t.label, t.created_at, t.last_used_at, "
+               "t.revoked_at, u.email FROM api_tokens t JOIN users u "
+               "ON u.tenant = t.tenant AND u.user_id = t.user_id")
+        params = []
+        if tenant is not None and user_id is not None:
+            sql += " WHERE t.tenant = ? AND t.user_id = ?"
+            params = [tenant, user_id]
+        return [_row(row) for row in self._all(sql + " ORDER BY t.created_at, t.id", params)]
+
+    def revoke_api_token(self, token_id: str, now: float) -> bool:
+        return self._execute("UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?",
+                             [now, token_id]).rowcount == 1
+
+    def migration_done(self, name: str) -> bool:
+        return self._one("SELECT name FROM store_migrations WHERE name = ?", [name]) is not None
+
+    def claim_migration(self, name: str) -> bool:
+        return self._execute("INSERT INTO store_migrations (name) VALUES (?) ON CONFLICT DO NOTHING",
+                             [name]).rowcount == 1
+
+    def list_targets(self, tenant: str, user_id: str | None, *, inherit: bool = False) -> list[dict[str, Any]]:
+        owner = "user_id IS NULL" if user_id is None else "user_id = ?"
+        if inherit:
+            owner = f"({owner} OR user_id IS NULL)"
+        args = [tenant] if user_id is None else [tenant, user_id]
+        rows = self._all(f"SELECT * FROM targets WHERE tenant = ? AND {owner} "
+                         "ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END, name", args)
+        return [_row(row) for row in rows]
+
+    def put_target(self, row: dict[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO targets (id, tenant, user_id, kind, name, type, spec_json, secret_ciphertext, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, COALESCE(user_id, ''), name) DO UPDATE SET "
+            "kind = excluded.kind, type = excluded.type, spec_json = excluded.spec_json, "
+            "secret_ciphertext = excluded.secret_ciphertext",
+            [row[k] for k in ("id", "tenant", "user_id", "kind", "name", "type", "spec_json",
+                              "secret_ciphertext", "created_at")],
+        )
+
+    def delete_target(self, tenant: str, user_id: str, name: str) -> bool:
+        return self._execute("DELETE FROM targets WHERE tenant = ? AND user_id = ? AND name = ?",
+                             [tenant, user_id, name]).rowcount == 1
+
+    def owner_parks(self, tenant: str, user_id: str) -> list[Parked]:
+        return [Parked.from_row(_row(row)) for row in self._all(
+            "SELECT * FROM parked WHERE tenant = ? AND user_id = ? ORDER BY created_at, id", [tenant, user_id])]
+
+    def owner_counts(self, tenant: str, user_id: str) -> dict[str, int]:
+        row = self._one("SELECT COUNT(*) AS n FROM parked WHERE tenant = ? AND user_id = ?", [tenant, user_id])
+        return {"parks": row["n"], "open_parks": self.count_open(tenant, user_id)}
+
+    def owner_notifications(self, tenant: str, user_id: str) -> list[dict[str, Any]]:
+        return [{**_row(row), "ok": bool(row["ok"])} for row in self._all(
+            "SELECT n.* FROM notify_log n JOIN parked p ON n.parked_id = p.id "
+            "WHERE p.tenant = ? AND p.user_id = ? ORDER BY n.at, n.id", [tenant, user_id])]
+
+    def owner_relay_data(self, tenant: str, user_id: str) -> dict[str, Any]:
+        jobs = self._all("SELECT * FROM relay_jobs WHERE tenant = ? AND user_id = ? ORDER BY created_at, id",
+                         [tenant, user_id])
+        relays = self._all("SELECT * FROM relays WHERE tenant = ? AND user_id = ? ORDER BY machine", [tenant, user_id])
+        return {"relay_jobs": [_job(row) for row in jobs], "relays": [_row(row) for row in relays]}
+
+    def delete_account(self, tenant: str, user_id: str) -> list[Parked] | None:
+        """Purge an account in one transaction; return snapshots for upstream cancellation."""
+        with self.transaction():
+            self.lock_owner(tenant, user_id)
+            if self.get_user(tenant, user_id) is None:
+                return None
+            owner = [tenant, user_id]
+            where = "tenant = ? AND user_id = ?"
+            locked = " FOR UPDATE" if self.backend == "postgres" else ""
+            parks = [Parked.from_row(_row(row)) for row in self._all(
+                f"SELECT * FROM parked WHERE {where}{locked}", owner)]
+            self._execute(f"DELETE FROM notify_log WHERE parked_id IN (SELECT id FROM parked WHERE {where})", owner)
+            for table in ("relay_jobs", "relays", "parked", "targets", "api_tokens", "users"):
+                self._execute(f"DELETE FROM {table} WHERE {where}", owner)
+            return parks
+
+    def admin_stats(self, now: float) -> dict[str, int]:
+        statuses = sorted(models.ACTIVE | {models.WAKING})
+        qs = ", ".join("?" for _ in statuses)
+        return {
+            "users": self._one("SELECT COUNT(*) AS n FROM users")["n"],
+            "open_parks": self._one(f"SELECT COUNT(*) AS n FROM parked WHERE status IN ({qs})", statuses)["n"],
+            "wakes_last_24h": self._one("SELECT COUNT(*) AS n FROM parked WHERE woken_at >= ?", [now - 86400])["n"],
+        }
+
+    def prune_finished(self, before: float) -> int:
+        """Purge old final parks in bounded batches, including their delivery records."""
+        count = 0
+        locking = " FOR UPDATE" if self.backend == "postgres" else ""
+        while True:
+            with self.transaction():
+                rows = self._all(
+                    "SELECT id FROM parked WHERE status IN (?, ?, ?, ?) "
+                    "AND COALESCE(finalized_at, woken_at, created_at) < ? "
+                    "ORDER BY COALESCE(finalized_at, woken_at, created_at), id LIMIT 500" + locking,
+                    [models.DONE, models.FAILED, models.EXPIRED, models.CANCELLED, before],
+                )
+                if not rows:
+                    return count
+                ids = [row["id"] for row in rows]
+                qs = ", ".join("?" for _ in ids)
+                self._execute(f"DELETE FROM notify_log WHERE parked_id IN ({qs})", ids)
+                self._execute(f"DELETE FROM relay_jobs WHERE parked_id IN ({qs})", ids)
+                count += self._execute(f"DELETE FROM parked WHERE id IN ({qs})", ids).rowcount
+
     # -- writes -------------------------------------------------------------
+
+    def check_live_token(self, tenant: str, user_id: str, token_id: str) -> None:
+        from taskparking.identity import AccessDenied
+
+        row = self._one("SELECT revoked_at FROM api_tokens WHERE tenant = ? AND user_id = ? AND id = ?",
+                        [tenant, user_id, token_id])
+        if row is None or row["revoked_at"] is not None:
+            raise AccessDenied("API token is no longer active")
+        user = self.get_user(tenant, user_id)
+        if not user or user["status"] == "suspended":
+            raise AccessDenied("user is suspended")
+
+    def insert_hosted(self, p: Parked, default_limit: int, token_id: str | None = None) -> None:
+        with self.transaction():
+            self.lock_owner(p.tenant, p.user_id)
+            if token_id:
+                self.check_live_token(p.tenant, p.user_id, token_id)
+            user = self.get_user(p.tenant, p.user_id)
+            if user and user["status"] == "suspended":
+                from taskparking.identity import AccessDenied
+
+                raise AccessDenied("user is suspended")
+            limit = user["max_open_parks"] if user and user["max_open_parks"] is not None else default_limit
+            if self.count_open(p.tenant, p.user_id) >= limit:
+                raise ValueError(f"you have reached your limit of {limit} unfinished parks; "
+                                 "cancel some with cancel_parked")
+            self.insert(p)
 
     def insert(self, p: Parked) -> None:
         """Insert; on an id collision, pick a new id (ids are short for the model's sake)."""
@@ -218,11 +454,10 @@ class Store:
         qs = ", ".join("?" for _ in COLUMNS)
         for _ in range(5):
             row = p.to_row()
-            try:
-                self._execute(f"INSERT INTO parked ({cols}) VALUES ({qs})", [row[c] for c in COLUMNS])
+            if self._execute(f"INSERT INTO parked ({cols}) VALUES ({qs}) ON CONFLICT (id) DO NOTHING",
+                             [row[c] for c in COLUMNS]).rowcount == 1:
                 return
-            except self._integrity_errors:
-                p.id = models.new_id()
+            p.id = models.new_id()
         raise RuntimeError("could not allocate a unique park id")
 
     def update(self, p: Parked) -> None:
@@ -335,12 +570,24 @@ class Store:
 
     # -- notification log ------------------------------------------------------
 
+    @contextmanager
+    def _existing_park(self, parked_id: str | None):
+        if parked_id is None:
+            yield True
+        else:
+            with self.transaction():
+                lock = " FOR UPDATE" if self.backend == "postgres" else ""
+                yield self._one("SELECT id FROM parked WHERE id = ?" + lock, [parked_id]) is not None
+
     def log_notification(self, parked_id: str, at: float, event: str, contact: str, method: str,
-                         ok: bool, detail: str | None = None) -> None:
-        self._execute(
-            "INSERT INTO notify_log (id, parked_id, at, event, contact, method, ok, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [secrets.token_hex(8), parked_id, at, event, contact, method, int(bool(ok)), (detail or "")[:1000]],
-        )
+                         ok: bool, detail: str | None = None, *, require_park: bool = False) -> None:
+        with self._existing_park(parked_id if require_park else None) as exists:
+            if exists:
+                self._execute(
+                    "INSERT INTO notify_log (id, parked_id, at, event, contact, method, ok, detail) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [secrets.token_hex(8), parked_id, at, event, contact, method, int(bool(ok)), (detail or "")[:1000]],
+                )
 
     def notifications(self, parked_id: str) -> list[dict[str, Any]]:
         rows = self._all("SELECT * FROM notify_log WHERE parked_id = ? ORDER BY at", [parked_id])
@@ -354,13 +601,16 @@ class Store:
     # -- relay jobs (hosted -> a user's laptop) ----------------------------------
 
     def enqueue_relay_job(self, tenant: str, user_id: str, machine: str | None, parked_id: str | None,
-                          kind: str, payload: dict[str, Any], now: float) -> str:
+                          kind: str, payload: dict[str, Any], now: float, *, require_park: bool = False) -> str:
         job_id = "J-" + secrets.token_hex(8)
-        self._execute(
-            "INSERT INTO relay_jobs (id, tenant, user_id, machine, parked_id, kind, payload, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [job_id, tenant, user_id, machine, parked_id, kind, json.dumps(payload, default=str), now],
-        )
+        with self._existing_park(parked_id if require_park else None) as exists:
+            if not exists:
+                raise KeyError("park was deleted before relay delivery")
+            self._execute(
+                "INSERT INTO relay_jobs (id, tenant, user_id, machine, parked_id, kind, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [job_id, tenant, user_id, machine, parked_id, kind, json.dumps(payload, default=str), now],
+            )
         return job_id
 
     def claim_relay_jobs(self, tenant: str, user_id: str, machine: str, now: float, lease_s: float,
@@ -431,12 +681,16 @@ class Store:
         )
         return cur.rowcount == 1
 
-    def touch_relay(self, tenant: str, user_id: str, machine: str, now: float) -> None:
-        self._execute(
-            "INSERT INTO relays (tenant, user_id, machine, last_seen) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT (tenant, user_id, machine) DO UPDATE SET last_seen = excluded.last_seen",
-            [tenant, user_id, machine, now],
-        )
+    def touch_relay(self, tenant: str, user_id: str, machine: str, now: float, *, token_id: str | None = None) -> None:
+        with self.transaction() if token_id else nullcontext():
+            if token_id:
+                self.lock_owner(tenant, user_id)
+                self.check_live_token(tenant, user_id, token_id)
+            self._execute(
+                "INSERT INTO relays (tenant, user_id, machine, last_seen) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (tenant, user_id, machine) DO UPDATE SET last_seen = excluded.last_seen",
+                [tenant, user_id, machine, now],
+            )
 
     def relays(self, tenant: str, user_id: str, seen_since: float) -> list[str]:
         rows = self._all(
@@ -462,7 +716,6 @@ class PostgresStore(Store):
         except ImportError as e:  # pragma: no cover — depends on the install
             raise RuntimeError("Postgres store needs psycopg: pip install 'taskparking[postgres]'") from e
         self._psycopg = psycopg
-        self._integrity_errors = (psycopg.IntegrityError,)
         self._conn = self._connect()
         self._init_schema()
 

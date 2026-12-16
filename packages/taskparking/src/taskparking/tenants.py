@@ -21,12 +21,16 @@ import logging
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from taskparking.config import Config
-from taskparking.contacts import ContactBook, ContactsError, load_contacts
+from taskparking.contacts import Contact, ContactBook, ContactsError, load_contacts
 from taskparking.identity import check_tenant
 from taskparking.models import LOCAL_TENANT
+from taskparking.stored_targets import StoredDestination
+
+if TYPE_CHECKING:
+    from taskparking.store import Store
 
 log = logging.getLogger("taskparking.tenants")
 
@@ -49,8 +53,9 @@ def _mtime(p: Path | None) -> float | None:
 
 
 class Tenants:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, store: Store | None = None):
         self.cfg = cfg
+        self.store = store
         self._cache: dict[str, tuple[tuple[Any, ...], TenantSettings]] = {}
 
     def _files(self, tenant: str) -> tuple[Path | None, Path | None, Path | None]:
@@ -60,8 +65,13 @@ class Tenants:
         folder = self.cfg.tenants_dir / check_tenant(tenant)
         return main_contacts, folder / "contacts.yaml", folder / "wakers.toml"
 
-    def get(self, tenant: str) -> TenantSettings:
+    def get(self, tenant: str, user_id: str | None = None) -> TenantSettings:
         files = self._files(tenant)
+        if self.store is not None and tenant != LOCAL_TENANT:
+            rows = self.store.list_targets(tenant, user_id, inherit=True)
+            if rows:
+                # Don't cache mutable or user-specific destination settings.
+                return self._load(tenant, *files, stored=rows)
         key = tuple((str(f), _mtime(f)) for f in files)
         hit = self._cache.get(tenant)
         if hit is not None and hit[0] == key:
@@ -71,7 +81,7 @@ class Tenants:
         return settings
 
     def _load(self, tenant: str, main_contacts: Path | None, t_contacts: Path | None,
-              t_wakers: Path | None) -> TenantSettings:
+              t_wakers: Path | None, *, stored: list[dict[str, Any]] = ()) -> TenantSettings:
         n = self.cfg.notify
         routes = dict(n.routes)
         targets = dict(self.cfg.targets)
@@ -89,8 +99,18 @@ class Tenants:
             if "on" in tn:
                 on = [str(x).lower() for x in tn["on"]]
             targets.update({str(k): dict(v) for k, v in (raw.get("targets") or {}).items()})
+        stored_routes = set()
+        for row in stored:
+            spec = {"type": row["type"], "_stored": StoredDestination(row, self.cfg.hosted.targets)}
+            if row["kind"] == "target":
+                targets[row["name"]] = spec
+            else:
+                routes[row["name"]] = spec
+                stored_routes.add(row["name"])
         contacts_path = t_contacts if (t_contacts is not None and t_contacts.exists()) else main_contacts
         book = load_contacts(contacts_path, routes=set(routes))
+        for name in stored_routes - book.groups.keys() - {"me", "log"}:
+            book.contacts.setdefault(name, Contact(name, name))
         book.validate_ids(default)
         return TenantSettings(tenant=tenant, contacts=book, targets=targets, routes=routes,
                               notify_default=default, notify_on=on)

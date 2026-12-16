@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from taskparking.config import Config, expand_env
-from taskparking.identity import Identity, TokenStore
+from taskparking.identity import AccessDenied, Identity, StoredTokens
 
 
 def _fastmcp_auth_base() -> tuple[Any, Any]:
@@ -34,11 +34,11 @@ def token_claims(ident: Identity) -> dict[str, Any]:
             "sub": f"{ident.tenant}:{ident.user}"}
 
 
-def make_token_verifier(tokens: TokenStore, cfg: Config) -> Any:
+def make_token_verifier(tokens: StoredTokens, cfg: Config) -> Any:
     TokenVerifier, AccessToken = _fastmcp_auth_base()
 
     class TaskParkingTokens(TokenVerifier):  # type: ignore[misc, valid-type]
-        """API tokens: tp_... strings, stored hashed in tokens.json."""
+        """API tokens: tp_... strings, stored as hashes."""
 
         def __init__(self) -> None:
             try:
@@ -48,7 +48,11 @@ def make_token_verifier(tokens: TokenStore, cfg: Config) -> Any:
             self._tokens = tokens
 
         async def verify_token(self, token: str) -> Any:
-            ident = self._tokens.verify(token)
+            try:
+                ident = self._tokens.verify(token)
+            except AccessDenied:
+                # The outer HTTP guard handles 403; never authenticate if state changed.
+                return None
             if ident is None:
                 return None
             return AccessToken(token=token, client_id=f"taskparking:{ident.tenant}:{ident.user}", scopes=[],
@@ -84,7 +88,7 @@ def make_oidc_provider(cfg: Config) -> Any:
     raise RuntimeError(f"[hosted.oidc].provider must be azure, oidc or remote, not {provider!r}")
 
 
-def build_auth(cfg: Config, tokens: TokenStore) -> Any:
+def build_auth(cfg: Config, tokens: StoredTokens) -> Any:
     mode = cfg.hosted.auth.replace(" ", "").lower()
     if mode == "none":
         return None

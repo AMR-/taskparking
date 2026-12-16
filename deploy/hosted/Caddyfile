@@ -1,6 +1,9 @@
 # TLS in front of hosted TaskParking. Caddy gets and renews the certificate itself.
 #   caddy run --config deploy/hosted/Caddyfile
 tp.example.com {
+	# The admin API is reached on the internal network, never through this public proxy.
+	respond /admin* 404
+
 	# flush_interval -1: pass streamed MCP responses and relay long-polls through without buffering.
 	reverse_proxy 127.0.0.1:8000 {
 		flush_interval -1

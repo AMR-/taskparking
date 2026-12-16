@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     ct = sub.add_parser("contacts", help="contacts file tools")
     ct.add_argument("what", choices=["check", "example"])
     ct.add_argument("--tenant")
-    tk = sub.add_parser("token", help="API tokens for a hosted instance (stored hashed in ~/.taskparking/tokens.json)")
+    tk = sub.add_parser("token", help="API tokens for a hosted instance (stored hashed in the configured store)")
     tks = tk.add_subparsers(dest="token_cmd", required=True)
     tkc = tks.add_parser("create")
     tkc.add_argument("--user", required=True, help="user id (e.g. their email or directory object id)")
@@ -91,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
     tks.add_parser("list")
     tkr = tks.add_parser("revoke")
     tkr.add_argument("token_id")
+    admin = sub.add_parser("admin-token", help="generate credentials for the internal admin API")
+    admin.add_subparsers(dest="admin_token_cmd", required=True).add_parser("create")
     rl = sub.add_parser("relay", help="laptop side of a hosted TaskParking ([remote] url + token)")
     rl.add_argument("--once", action="store_true", help="poll once and exit (for testing)")
     rl.add_argument("--wait", type=float, help="long-poll seconds (default [relay].poll_wait_seconds)")
@@ -148,6 +150,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if cmd == "token":
         return _token(a)
+    if cmd == "admin-token":
+        import secrets
+
+        from taskparking.admin import ADMIN_PREFIX
+        from taskparking.identity import _hash
+
+        token = ADMIN_PREFIX + secrets.token_urlsafe(32)
+        print(f"Admin token (shown once): {token}")
+        print(f"TASKPARKING_ADMIN_TOKEN_HASH={_hash(token)}")
+        return 0
     if cmd == "contacts":
         return _contacts(a)
     if cmd == "relay":
@@ -223,10 +235,21 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _token(a: argparse.Namespace) -> int:
-    from taskparking.identity import IdentityError, TokenStore
+    from contextlib import closing
+
+    from taskparking.identity import StoredTokens
+    from taskparking.store import make_store
 
     cfg = load_config()
-    store = TokenStore(cfg.tokens_path)
+    with closing(make_store(cfg)) as db:
+        store = StoredTokens(db)
+        store.import_legacy(cfg.tokens_path)
+        return _token_command(a, cfg, store)
+
+
+def _token_command(a, cfg, store) -> int:
+    from taskparking.identity import IdentityError
+
     if a.token_cmd == "create":
         try:
             token, rec = store.create(a.tenant or cfg.hosted.default_tenant, a.user, email=a.email, name=a.name,

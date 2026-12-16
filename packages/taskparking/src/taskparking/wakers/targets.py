@@ -33,13 +33,13 @@ import time
 from typing import Any
 
 from taskparking.config import expand_env, require_secret
+from taskparking.stored_targets import CHATGPT_API, StoredDestination
 from taskparking.wakers.base import WakeContext, Waker
 from taskparking.wakers.httppost import post_json
 from taskparking.wakers.webhook import WebhookWaker
 
 TARGET_TYPES = {"power_automate", "chatgpt", "webhook"}
 PLATFORM_OF = {"power_automate": "copilot", "chatgpt": "chatgpt", "webhook": "webhook"}
-CHATGPT_API = "https://api.chatgpt.com"
 
 
 def validate_target(name: str, spec: dict[str, Any]) -> None:
@@ -58,24 +58,35 @@ def platform_of(spec: dict[str, Any]) -> str:
 
 class TargetWaker(Waker):
     def __init__(self, name: str, spec: dict[str, Any], retries: int = 3, backoff_s: float = 2.0):
-        validate_target(name, spec)
+        if not isinstance(spec.get("_stored"), StoredDestination):
+            validate_target(name, spec)
         self.name = name
         self.spec = spec
         self.retries = retries
         self.backoff_s = backoff_s
 
     async def fire(self, ctx: WakeContext) -> dict[str, Any]:
-        t = self.spec["type"]
+        stored = self.spec.get("_stored")
+        if isinstance(stored, StoredDestination):
+            spec = {**stored.spec(), "type": self.spec["type"]}
+            if spec["type"] == "chatgpt":
+                spec["token"] = spec.pop("secret")
+            return await self._fire(ctx, spec, stored)
+        return await self._fire(ctx, self.spec, None)
+
+    async def _fire(self, ctx: WakeContext, spec: dict[str, Any], stored: StoredDestination | None) -> dict[str, Any]:
+        t = spec["type"]
         if t == "webhook":
-            rep = await WebhookWaker(self.spec, self.retries, self.backoff_s, f"[targets.{self.name}]").fire(ctx)
+            rep = await WebhookWaker(spec, self.retries, self.backoff_s, f"[targets.{self.name}]",
+                                     stored=stored).fire(ctx)
             return {**rep, "target": self.name}
         if t == "power_automate":
-            return await self._power_automate(ctx)
-        return await self._chatgpt(ctx)
+            return await self._power_automate(ctx, spec, stored)
+        return await self._chatgpt(ctx, spec, stored)
 
-    async def _power_automate(self, ctx: WakeContext) -> dict[str, Any]:
+    async def _power_automate(self, ctx: WakeContext, spec: dict, stored: StoredDestination | None) -> dict[str, Any]:
         p = ctx.parked
-        url = expand_env(self.spec["url"])
+        url = spec["url"] if stored else expand_env(spec["url"])
         if not url:
             raise RuntimeError(f"[targets.{self.name}].url expands to empty")
         payload = {
@@ -89,7 +100,8 @@ class TargetWaker(Waker):
             "tenant": p.tenant,
             "sent_at": time.time(),
         }
-        res = await post_json(url, payload, retries=self.retries, backoff_s=self.backoff_s)
+        post = stored.post if stored else post_json
+        res = await post(url, payload, retries=self.retries, backoff_s=self.backoff_s)
         report: dict[str, Any] = {"waker": "power_automate", "target": self.name, "status": res.status,
                                   "attempts": res.attempts}
         if isinstance(res.body, dict):
@@ -101,23 +113,24 @@ class TargetWaker(Waker):
                 report["wake_link"] = link
         return report
 
-    async def _chatgpt(self, ctx: WakeContext) -> dict[str, Any]:
+    async def _chatgpt(self, ctx: WakeContext, spec: dict, stored: StoredDestination | None) -> dict[str, Any]:
         p = ctx.parked
-        token = require_secret(self.spec["token"], f"[targets.{self.name}].token")
-        trigger = str(expand_env(self.spec["trigger_id"]))
+        token = spec["token"] if stored else require_secret(spec["token"], f"[targets.{self.name}].token")
+        trigger = str(spec["trigger_id"] if stored else expand_env(spec["trigger_id"]))
         if not trigger.replace("_", "").isalnum():
             raise RuntimeError(f"[targets.{self.name}].trigger_id {trigger!r} doesn't look like agtch_...")
-        base = str(self.spec.get("api_base") or CHATGPT_API).rstrip("/")
+        base = str(spec.get("api_base") or CHATGPT_API).rstrip("/")
         body: dict[str, Any] = {"input": ctx.prompt}
-        if self.spec.get("conversation", "park") == "park":
+        if spec.get("conversation", "park") == "park":
             body["conversation_key"] = f"taskparking-{p.id}"
         headers = {
             "Authorization": f"Bearer {token}",
             # Same key for retries of the same event; a later event (another outcome) gets a new one.
             "Idempotency-Key": f"taskparking-{p.id}-{ctx.outcome}",
         }
-        res = await post_json(f"{base}/v1/workspace_agents/{trigger}/trigger", body, headers,
-                              retries=self.retries, backoff_s=self.backoff_s)
+        post = stored.post if stored else post_json
+        res = await post(f"{base}/v1/workspace_agents/{trigger}/trigger", body, headers,
+                         retries=self.retries, backoff_s=self.backoff_s)
         report: dict[str, Any] = {"waker": "chatgpt", "target": self.name, "status": res.status,
                                   "attempts": res.attempts}
         if isinstance(res.body, dict):

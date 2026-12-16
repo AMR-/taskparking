@@ -14,7 +14,7 @@ import pytest
 
 import tasksfake
 from taskparking import models
-from taskparking.identity import Identity, TokenStore
+from taskparking.identity import Identity, StoredTokens
 from taskparking.relay_client import Relay, cwd_allowed
 from taskparking.remote import RemoteClient, RemoteError, check_url
 from taskparking.wakers.command import CommandWaker
@@ -285,10 +285,10 @@ async def test_hosted_routes_end_to_end(make_daemon, cfg, clock, handoff, tmp_pa
     cfg.hosted.enabled = True
     cfg.hosted.port = 0
     cfg.hosted.auth = "tokens"
-    ts = TokenStore(cfg.tokens_path)
+    d = make_daemon()
+    ts = StoredTokens(d.store, clock.now)
     token, _ = ts.create("acme", "alice", email="alice@acme.example")
     bob_token, _ = ts.create("acme", "bob")
-    d = make_daemon()
     srv = HostedServer(d, cfg, with_mcp=False)
     d.hosted = srv
     await srv.start()

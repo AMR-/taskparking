@@ -1,7 +1,10 @@
+import json
+import re
 from pathlib import Path
 
 from taskparking.cli import main
 from taskparking.config import load_config
+from taskparking.identity import _hash
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG_EXAMPLE = ROOT / "packages" / "taskparking" / "src" / "taskparking" / "example_config.toml"
@@ -46,3 +49,22 @@ def test_service_env_includes_path_and_extras(monkeypatch):
     env = service_env()
     assert env["PATH"] == "/opt/agents/bin:/usr/bin" and env["EXPERT_DESK_TOKEN"] == "t"
     assert "UNRELATED" not in env and env["TASKPARKING_SERVICE_ENV"] == "EXPERT_DESK_TOKEN"
+
+
+def test_managed_token_commands(cfg, capsys):
+    assert main(["admin-token", "create"]) == 0
+    result = capsys.readouterr().out
+    token = re.search(r"tp_admin_[\w-]+", result)[0]
+    assert f"TASKPARKING_ADMIN_TOKEN_HASH={_hash(token)}" in result
+    assert main(["token", "create", "--user", "alex", "--label", "test"]) == 0
+    result = capsys.readouterr().out
+    token_id = re.search(r"T-[0-9a-f]+", result)[0]
+    token = re.search(r"tp_[\w-]+", result)[0]
+    assert cfg.store_path.is_file() and not cfg.tokens_path.exists()
+    assert main(["token", "list"]) == 0
+    result = capsys.readouterr().out
+    assert json.loads(result)[0]["id"] == token_id and token not in result and _hash(token) not in result
+    assert main(["token", "revoke", token_id]) == 0
+    capsys.readouterr()
+    assert main(["token", "list"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["revoked_at"] is not None

@@ -17,9 +17,18 @@ tenant_id = "${ENTRA_TENANT_ID}"
 required_scopes = ["taskparking"]
 jwt_signing_key = "${TASKPARKING_JWT_KEY}"
 
+# [hosted.admin]
+# enabled = false
+# token_hash = ""                      # or set TASKPARKING_ADMIN_TOKEN_HASH
+# allow_from = ["127.0.0.1/32", "::1/128"] # actual connecting peers, not forwarding headers
+
+# [hosted.targets]
+# allowed_hosts = { power_automate = [], chatgpt = [], webhook = [] } # empty = any public HTTPS host
+
 [store]
 backend = "sqlite"                     # "postgres" + dsn for several instances / managed backups
 # dsn = "${TASKPARKING_PG_DSN}"
+# retention_days = 0                   # keep finished parks forever
 
 [webhook_receiver]
 # Webhook parks complete at {public_url}/webhook/<token> on the hosted server itself.

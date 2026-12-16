@@ -132,13 +132,14 @@ class Daemon:
         self.wakers = wakers or make_registry(self.cfg)
         if not self.wakers.has("relay"):
             self.wakers.register(RelayWaker(self.store, self.clock))
-        self.tenants = Tenants(self.cfg)
+        self.tenants = Tenants(self.cfg, self.store)
         self.notifier = Notifier(self.cfg, self.store, self.tenants, call_tool=self._route_call_tool,
                                  now=self.clock.now)
         self.watcher = Watcher(self.store, self.clock, self.upstream, self.wakers, notifier=self.notifier,
                                tenants=self.tenants,
                                relay_timeout_s=self.cfg.hosted.relay_job_timeout_hours * 3600)
         self._stop = asyncio.Event()
+        self._next_retention_sweep: float | None = None
         self._ipc: IpcServer | None = None
         self.webhooks: WebhookReceiver | None = None
         if self.cfg.webhook_receiver.enabled:
@@ -219,9 +220,6 @@ class Daemon:
         if kind not in models.WAIT_KINDS:
             raise ValueError(f"wait_on.kind must be one of {sorted(models.WAIT_KINDS)}")
         machine = origin.get("machine") if not ident.is_local else None
-        if not ident.is_local and self.store.count_open(ident.tenant, ident.user) >= self.cfg.hosted.max_open_parks_per_user:
-            raise ValueError(f"you have {self.cfg.hosted.max_open_parks_per_user} unfinished parks (the limit); "
-                             "cancel some with cancel_parked")
         waker, targets, notify = self._park_waker_and_notify(ident, waker, notify, machine)
         if waker in targets and not self.wakers.has(waker):
             platform = platform_of(targets[waker])
@@ -297,7 +295,10 @@ class Daemon:
             p.check_tool = str(wait_on["name"])
             p.check_args = {"arguments": arguments, "delivery": delivery}
             p.next_poll_at = now + p.poll_interval_s
-        self.store.insert(p)
+        if ident.is_local:
+            self.store.insert(p)
+        else:
+            self.store.insert_hosted(p, self.cfg.hosted.max_open_parks_per_user, ident.token_id)
         if kind == models.WAIT_EVENT:
             try:
                 await self._start_event_park(p)
@@ -472,7 +473,7 @@ class Daemon:
         lease = self.cfg.hosted.relay_lease_seconds
         while True:
             now = self.clock.now()
-            self.store.touch_relay(identity.tenant, identity.user, machine, now)
+            self.store.touch_relay(identity.tenant, identity.user, machine, now, token_id=identity.token_id)
             jobs = self.store.claim_relay_jobs(identity.tenant, identity.user, machine, now, lease)
             if jobs or time.monotonic() >= deadline or self._stop.is_set():
                 return {"jobs": jobs}
@@ -507,7 +508,7 @@ class Daemon:
                                machine: str | None) -> tuple[str, dict[str, dict[str, Any]], list[str] | None]:
         """Validate the waker and the contact ids against the caller's tenant settings."""
         try:
-            settings = self.tenants.get(ident.tenant)
+            settings = self.tenants.get(ident.tenant, ident.user)
         except (ContactsError, OSError, ValueError) as e:
             if notify:
                 raise ValueError(f"cannot check notify ids: contacts/wakers settings are invalid: {e}") from e
@@ -574,6 +575,10 @@ class Daemon:
                          "refresh_before": sub.refresh_before, "webhook_url": url}
                 self.store.set_fields(p.id, check_args=state, next_poll_at=self.watcher.event_renew_at(
                     sub.refresh_before, self.clock.now()))
+                if self.store.get(p.id) is None:
+                    p.check_args = state
+                    await self.watcher.end_event_subscription(p)
+                    raise ValueError("account was deleted while subscribing")
                 return
         if "poll" not in modes:
             raise ValueError(f"can't wait on {name!r}: the server offers {modes}, and TaskParking waits by poll "
@@ -604,7 +609,15 @@ class Daemon:
         return {"parked_id": p.id, "completed": ok}
 
     async def tick(self) -> int:
-        return await self.watcher.tick()
+        changed = await self.watcher.tick()
+        days = self.cfg.store.retention_days
+        now = self.clock.now()
+        if days and (self._next_retention_sweep is None or now >= self._next_retention_sweep):
+            removed = self.store.prune_finished(now - days * 86_400)
+            self._next_retention_sweep = now + 86_400
+            if removed:
+                log.info("store retention removed %d finished parks", removed)
+        return changed
 
     async def shutdown(self) -> dict[str, Any]:
         self._stop.set()

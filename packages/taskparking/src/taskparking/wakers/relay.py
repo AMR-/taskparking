@@ -44,5 +44,5 @@ class RelayWaker(Waker):
             "prompt": ctx.prompt,
         }
         job = self.store.enqueue_relay_job(p.tenant, p.user_id, p.origin_machine, p.id, "wake", payload,
-                                           self.clock.now())
+                                           self.clock.now(), require_park=True)
         return {"waker": "relay", "deferred": True, "job": job, "machine": p.origin_machine}

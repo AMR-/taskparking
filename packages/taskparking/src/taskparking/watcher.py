@@ -140,7 +140,7 @@ class Watcher:
         if ok:
             final = p.outcome or models.DONE
             return self.store.transition(p.id, models.WAKING, final, expected_attempt=wake_attempt,
-                                         woken_at=self.clock.now())
+                                         **self._wake_timestamps(final))
         err = report.get("error") if isinstance(report, dict) else report
         changed = self.store.transition(p.id, models.WAKING, models.WAKE_FAILED,
                                         expected_attempt=wake_attempt,
@@ -229,16 +229,8 @@ class Watcher:
         p = self.store.get(parked_id)
         if p is None:
             raise KeyError(parked_id)
-        if p.wait_kind == models.WAIT_TASK and p.status in models.ACTIVE and p.upstream_task_id:
-            try:
-                handle = self.handles.get(p.id)
-                if handle is None:  # e.g. after a daemon restart: cancel by task id
-                    handle = await tasks_adapter.reattach(await self.upstream.client(p.upstream_server),
-                                                          p.upstream_task_id)
-                await tasks_adapter.cancel(handle)  # cooperative; the park is cancelled regardless
-            except Exception as e:  # noqa: BLE001
-                log.warning("cancel upstream task for %s failed: %s", p.id, e)
-        changed = self.store.transition(p.id, list(models.ACTIVE), models.CANCELLED)
+        await self.cancel_upstream_task(p)
+        changed = self.store.transition(p.id, list(models.ACTIVE), models.CANCELLED, finalized_at=self.clock.now())
         self.handles.pop(parked_id, None)
         if changed and p.wait_kind == models.WAIT_EVENT:
             self.end_event_subscription_bg(p)
@@ -246,6 +238,17 @@ class Watcher:
         if changed and fresh is not None:
             self._notify_bg(fresh, models.CANCELLED)  # only if "cancelled" is in [notify].on
         return fresh  # type: ignore[return-value]
+
+    async def cancel_upstream_task(self, p: Parked, *, forget: bool = False) -> None:
+        handle = self.handles.pop(p.id, None) if forget else self.handles.get(p.id)
+        if p.wait_kind == models.WAIT_TASK and p.status in models.ACTIVE and p.upstream_task_id:
+            try:
+                if handle is None:  # e.g. after a daemon restart: cancel by task id
+                    handle = await tasks_adapter.reattach(await self.upstream.client(p.upstream_server),
+                                                          p.upstream_task_id)
+                await tasks_adapter.cancel(handle)  # cooperative; the park is cancelled regardless
+            except Exception as e:  # noqa: BLE001
+                log.warning("cancel upstream task for %s failed: %s", p.id, e)
 
     # -- event parks (MCP Events) ------------------------------------------------------
 
@@ -259,21 +262,20 @@ class Watcher:
     def end_event_subscription_bg(self, p: Parked) -> None:
         """Unsubscribe a webhook event park in the background (best effort: an unrenewed
         subscription lapses at its TTL anyway)."""
+        t = asyncio.create_task(self.end_event_subscription(p))
+        self._bg.add(t)
+        t.add_done_callback(self._bg.discard)
+
+    async def end_event_subscription(self, p: Parked) -> None:
         args = p.check_args or {}
         if args.get("delivery") != "webhook" or not args.get("webhook_url") or not p.upstream_server:
             return
-
-        async def run() -> None:
-            try:
-                client = await self.upstream.client(p.upstream_server)
-                await events_adapter.unsubscribe_webhook(client, p.check_tool or "", args.get("arguments"),
-                                                         args["webhook_url"])
-            except Exception as e:  # noqa: BLE001
-                log.info("park %s: unsubscribe failed (%s); it lapses at its TTL", p.id, e)
-
-        t = asyncio.create_task(run())
-        self._bg.add(t)
-        t.add_done_callback(self._bg.discard)
+        try:
+            client = await self.upstream.client(p.upstream_server)
+            await events_adapter.unsubscribe_webhook(client, p.check_tool or "", args.get("arguments"),
+                                                     args["webhook_url"])
+        except Exception as e:  # noqa: BLE001
+            log.info("park %s: unsubscribe failed (%s); it lapses at its TTL", p.id, type(e).__name__)
 
     async def _check_event(self, p: Parked, now: float) -> bool:
         assert p.upstream_server and p.check_tool
@@ -290,6 +292,9 @@ class Watcher:
                 args["truncated"] = True
             self.store.set_fields(p.id, check_args=args, attempts=0, last_error=None,
                                   next_poll_at=self.event_renew_at(sub.refresh_before, now))
+            fresh = self.store.get(p.id)
+            if fresh is None or fresh.status in models.TERMINAL:
+                self.end_event_subscription_bg(p)  # deleted/cancelled while awaiting renewal
             return False
         res = await events_adapter.poll(client, p.check_tool, args.get("arguments"), args.get("cursor"),
                                         max_events=1)
@@ -312,7 +317,7 @@ class Watcher:
         targets = None
         if self.tenants is not None:
             try:
-                targets = self.tenants.get(p.tenant).targets
+                targets = self.tenants.get(p.tenant, p.user_id).targets
             except Exception as e:  # noqa: BLE001 — a broken tenant file must not stop built-in wakers
                 log.error("park %s: tenant settings for %r unreadable: %s", p.id, p.tenant, e)
         return self.wakers.resolve(p.waker, targets)
@@ -366,7 +371,7 @@ class Watcher:
 
     def _wake_succeeded(self, p: Parked, final: str, report: dict[str, Any],
                         notify_success: bool) -> dict[str, Any]:
-        fields: dict[str, Any] = {"woken_at": self.clock.now()}
+        fields: dict[str, Any] = self._wake_timestamps(final)
         link = report.get("wake_link")
         if link:
             fields["wake_link"] = link
@@ -375,6 +380,13 @@ class Watcher:
         if changed and notify_success:
             self._notify_bg(self.store.get(p.id) or p, final)
         return {"ok": True, "report": report}
+
+    def _wake_timestamps(self, final: str) -> dict[str, float]:
+        now = self.clock.now()
+        fields = {"woken_at": now}
+        if final in {models.DONE, models.FAILED, models.EXPIRED, models.CANCELLED}:
+            fields["finalized_at"] = now
+        return fields
 
     def _backoff(self, p: Parked, now: float, error: str) -> None:
         attempts = p.attempts + 1
