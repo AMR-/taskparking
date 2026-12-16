@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from taskparking.models import DEFAULT_NOTIFY_ON
+
 # ${NAME} (TaskParking, Claude Code) and {env:NAME} (OpenCode)
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -44,7 +46,7 @@ def require_secret(configured: str | None, what: str, env: dict[str, str] | None
 
 
 def expand_env(value: Any, env: dict[str, str] | None = None) -> Any:
-    """Expand ${VAR} from the daemon's environment at spawn time. Never persisted."""
+    """Expand ${VAR} and {env:VAR}; unset variables expand to empty strings."""
     env = os.environ if env is None else env
 
     def one(s: str) -> str:
@@ -139,9 +141,6 @@ class WakerConfig:
     # goes to wake_failed.
     retries: int = 3
     retry_backoff_s: float = 2.0
-
-
-DEFAULT_NOTIFY_ON = ["done", "failed", "expired", "input_required", "wake_failed", "blocked_auth"]
 
 
 @dataclass

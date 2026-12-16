@@ -1,9 +1,8 @@
-# Adding TaskParking to your own agent
+# Connect TaskParking to an agent
 
-This guide is for using TaskParking in your everyday work: your projects,
-your Claude Code / Codex / OpenCode setup. (To try it in a throwaway test
-folder first, use [`examples/agents/setup.py`](../examples/agents/README.md),
-which does everything below automatically.)
+Connect the TaskParking MCP server, choose how the agent learns when to
+park, and configure wake-up if you need it. For an isolated example, use the
+[test-agent kits](../examples/agents/README.md).
 
 - [What "an agent" means here](#what-an-agent-means-here)
 - [The three pieces](#the-three-pieces)
@@ -12,9 +11,9 @@ which does everything below automatically.)
   - [Option A: a skill (recommended)](#option-a-a-skill-recommended)
   - [Option B: always-on instructions](#option-b-always-on-instructions)
   - [Option C: a named agent](#option-c-a-named-agent)
-  - [Doing nothing](#doing-nothing)
+  - [Built-in instructions](#built-in-instructions)
 - [Step 3: connect the servers you'll park on](#step-3-connect-the-servers-youll-park-on)
-- [Step 4: choose how you want to be woken](#step-4-choose-how-you-want-to-be-woken)
+- [Step 4: choose how to resume](#step-4-choose-how-to-resume)
 - [Step 5: check it works](#step-5-check-it-works)
 - [Sharing with a team](#sharing-with-a-team)
 - [Customizing the rules](#customizing-the-rules)
@@ -60,19 +59,19 @@ your context until something slow comes up.
 
 ## Step 1: connect the TaskParking server
 
-Install TaskParking once ([DEPLOYMENT.md §3](DEPLOYMENT.md#3-install)), then
-register it at **user scope**, so every project gets it:
+[Install TaskParking](DEPLOYMENT.md#3-install), then register it with your
+client. These commands use the user configuration:
 
 ```bash
 TP=/abs/path/to/taskparking
 
 claude mcp add --scope user taskparking -- uv --project "$TP" run taskparking serve
 codex mcp add taskparking -- uv --project "$TP" run taskparking serve
-opencode mcp add --global taskparking -- uv --project "$TP" run taskparking serve
 ```
 
-Per-agent file formats, if you'd rather edit config by hand:
-[DEPLOYMENT.md §4](DEPLOYMENT.md#4-register-with-your-agents).
+For OpenCode, use the [`opencode.json` example](DEPLOYMENT.md#43-opencode).
+See [MCP configuration](DEPLOYMENT.md#4-register-with-your-agents) for project
+scope and other clients.
 
 ## Step 2: teach the agent when to park
 
@@ -325,7 +324,7 @@ opencode_no_session = 'opencode run --agent parker --continue {prompt}'
 | Codex profile | `developer_instructions` | `[mcp_servers.*]` in the profile | shared; toggle with `skills.config` | `sandbox_mode`, `approval_policy` |
 | OpenCode agent | body of the file | servers are global; enable per agent with `tools` | shared; allow/deny per agent with `permission.skill` | `permission` |
 
-### Doing nothing
+### Built-in instructions
 
 TaskParking's server sends the agent short built-in instructions when it
 connects: what `park` and `resume` do, the `wait_on` shapes and the
@@ -349,11 +348,12 @@ servers with your agent as usual (`claude mcp add …`). Two things matter:
 - **They should be TaskParking-compatible**, meaning they hand out tickets
   that survive restarts. Servers built with `taskparking-server` are.
   Third-party servers that only speak MCP Tasks work through `call`.
-  Servers that offer the MCP Events extension can be waited on with an
-  event park (`{"kind": "event", "server", "name", "arguments"}`).
-  See [USAGE.md §9](USAGE.md#9-for-mcp-server-authors-taskparking-server).
+  For servers that offer the MCP Events extension, use an
+  [event park](USAGE.md#event-the-first-matching-event-from-an-events-server).
+  For example, wait for a build to finish:
+  `{"kind": "event", "server": "ci", "name": "build.finished", "arguments": {"repo": "acme/api"}}`.
 
-## Step 4: choose how you want to be woken
+## Step 4: choose how to resume
 
 The default is `notify`: a desktop notification. You then open any
 session and say "resume P-…". Nothing else to set up. To also tell other

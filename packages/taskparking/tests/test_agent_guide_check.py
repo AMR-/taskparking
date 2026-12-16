@@ -26,7 +26,7 @@ def _seed_store(home: Path, **fields):
 
 
 def test_checker_passes_and_fails(tmp_path, monkeypatch):
-    home = tmp_path / "home"
+    home = tmp_path / "home #1"
     home.mkdir()
     monkeypatch.setenv("TASKPARKING_HOME", str(home))
     work = tmp_path / "work"

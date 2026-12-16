@@ -65,8 +65,11 @@ def test_store_round_trip_and_cas(store):
     assert q.created_at == pytest.approx(1_700_000_000.123, abs=1e-6)  # DOUBLE PRECISION, not 4-byte REAL
     assert (q.notify, q.label, q.check_args, q.tenant) == (["me", "team"], "L", {"ticket_id": "T-1"}, "acme")
     assert store.get_by_webhook_token("tok").id == p.id
+    assert store.count_by_status(models.WAITING) == 1
     assert store.transition(p.id, models.WAITING, models.WAKING, result={"r": 1}, outcome="done")
     assert not store.transition(p.id, models.WAITING, models.WAKING)  # CAS: second claim loses
+    assert store.count_by_status(models.WAITING) == 0
+    assert store.count_by_status(models.WAKING) == 1
     store.set_fields(p.id, notify=None, wake_link="https://x")
     q = store.get(p.id)
     assert (q.status, q.result, q.notify, q.wake_link) == (models.WAKING, {"r": 1}, None, "https://x")

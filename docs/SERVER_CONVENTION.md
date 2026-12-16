@@ -1,11 +1,9 @@
-# The TaskParking ticket convention (v1.2)
+# TaskParking ticket convention (v1.2)
 
-This page defines what an MCP server must do so that an agent can **park**
-on it: start slow work, stop, and be resumed later when the work is done.
-It's a small wire format, not a library. Implement it however suits your
-server's storage. [`taskparking-server`](../packages/taskparking-server/)
-is one implementation (useful when the slow work runs inside your server
-process), but nothing here requires it.
+A start tool returns a ticket immediately; a check tool reports the eventual
+outcome. This lets an MCP client start slow work without keeping the original
+request open. Implement the protocol against your own store or use the
+[`taskparking-server` helper](../packages/taskparking-server/).
 
 To check a server against this page:
 
@@ -255,9 +253,9 @@ tool starts it, and that the result should be parked. For example:
 
 ## Checking a server
 
-`taskparking check-server` connects to a server, starts a ticket, polls it
-to the end, and checks every rule on this page that can be checked from
-outside. It never needs the daemon.
+`taskparking check-server` connects to a server, starts a ticket, and polls
+it to the end. It checks the ticket behavior listed below, but doesn't
+exercise the optional Events support. It never needs the daemon.
 
 ```bash
 # a server your agents already have configured, by name

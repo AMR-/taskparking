@@ -1,7 +1,7 @@
 """Thin adapter over fastmcp-events' client functions, so the rest of the daemon never imports it.
 
 MCP Events extension (io.modelcontextprotocol/events, SEP-3415). Uses only what
-fastmcp_events exports (read from its source, v4.2.7, subscription.py and client.py):
+fastmcp_events exports:
 `EventsClientExtension` (passed to `Client(extensions=[...])`), `list_events`,
 `poll_events_mcp`, `subscribe_webhook` and `unsubscribe_webhook`. Errors come back as
 the SDK's `MCPError` with the extension's codes.
@@ -22,10 +22,10 @@ INVALID_PARAMS = -32602
 METHOD_NOT_FOUND = -32601
 NOT_FOUND = -32023
 FORBIDDEN = -32024
-RESOURCE_EXHAUSTED = -32025
 UNSUPPORTED = -32026
 CALLBACK_ENDPOINT_ERROR = -32027
-# A park can't go on after these: the event type is gone, access was refused, the arguments are wrong.
+# These errors cannot be fixed by retrying. Other failures back off,
+# including a server temporarily running out of subscription capacity.
 TERMINAL_CODES = {INVALID_PARAMS, METHOD_NOT_FOUND, NOT_FOUND, FORBIDDEN, UNSUPPORTED}
 
 

@@ -551,6 +551,10 @@ class Store:
         params.append(limit)
         return [Parked.from_row(_row(r)) for r in self._all(q, params)]
 
+    def count_by_status(self, status: str) -> int:
+        row = self._one("SELECT COUNT(*) AS n FROM parked WHERE status = ?", [status])
+        return int(dict(row)["n"])
+
     def count_open(self, tenant: str, user_id: str) -> int:
         """Parks of one owner that aren't finished (for the hosted per-user cap)."""
         open_statuses = sorted(models.ACTIVE | {models.WAKING})

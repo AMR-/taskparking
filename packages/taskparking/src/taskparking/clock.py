@@ -1,7 +1,7 @@
-"""Injectable clock.
+"""Injectable wall clock for park scheduling and stored timestamps.
 
-The daemon never calls time.time() directly. Tests (and the TASKPARKING_CLOCK
-env var) swap in a FakeClock so timer parks and expiry run in milliseconds.
+Tests advance a FakeClock to trigger timer parks and expiry without sleeping.
+Operational timeouts use elapsed real time, independent of this clock.
 """
 
 from __future__ import annotations

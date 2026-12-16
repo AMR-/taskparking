@@ -1,12 +1,8 @@
 # delay-server
 
-An MCP server that takes exactly as long as you tell it to. It exists so you
-can test agents that use TaskParking against something slow, predictable and
-free: no API tokens, no real coworkers, no flaky external services.
-
-It is built with `taskparking-server`, so it is also a second reference
-implementation of a TaskParking-compatible server, this time one meant to
-be **hosted** rather than run as a local subprocess.
+A reference MCP server that returns a payload after a requested delay.
+Use it to test ticket polling, MCP Tasks, and signed callbacks without
+calling an external service. It runs locally or in a container.
 
 ## Tools
 
@@ -45,8 +41,9 @@ Register it with an agent as an HTTP server, e.g. Claude Code:
 claude mcp add --scope user --transport http delay-server http://127.0.0.1:8080/mcp
 ```
 
-Because it is HTTP, TaskParking's daemon reaches the same instance your
-agent used. Nothing is spawned, and tickets are shared trivially.
+Register the same URL with the agent and TaskParking so both reach the
+same ticket store. TaskParking can discover the URL from the agent's MCP
+configuration.
 
 ## Host it
 
@@ -78,18 +75,11 @@ Environment variables: `MAX_DELAY_S` (default 86400), `MAX_PENDING`
 ### Restarts
 
 Tickets live in SQLite on the mounted disk. If the server restarts
-mid-delay, the next `check_ticket` notices the old process is gone, claims
-the ticket, and the `recover` hook finishes it at the original due time.
-So a deploy during a 6-hour delay costs nothing.
+mid-delay, the next `check_ticket` can reclaim the ticket and the recovery
+hook uses its original due time. For a callback still pending during restart,
+use the check tool to confirm the outcome.
 
-### Abuse
+### Resource limits
 
-This is a sleep-as-a-service endpoint, so cap it: `MAX_DELAY_S` and
-`MAX_PENDING` are enforced per instance. If you publish a URL, expect to
-add rate limiting at the edge.
-
-## Public instance
-
-If you host one for the community, put its URL here and in the top-level
-README. Suggested limits for a shared instance: `MAX_DELAY_S=7200`,
-`MAX_PENDING=500`.
+Set `MAX_DELAY_S` and `MAX_PENDING` to bound work per instance. If the
+endpoint is publicly reachable, apply rate limits at the proxy.

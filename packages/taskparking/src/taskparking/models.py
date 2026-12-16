@@ -32,7 +32,7 @@ POLLING = {WAITING, WAKING}                         # wait() keeps waiting only 
 WAIT_TASK = "task"        # an MCP Tasks handle on an upstream server (proxy / call path)
 WAIT_TICKET = "ticket"    # poll a check-tool on an upstream server (side-by-side path)
 WAIT_TIMER = "timer"      # wake at a wall-clock time
-WAIT_WEBHOOK = "webhook"  # wake when a signed POST arrives with this token
+WAIT_WEBHOOK = "webhook"  # complete on a POST to the park's capability URL, signed if required
 WAIT_EVENT = "event"      # wake on the first matching event from an upstream's Events extension
 
 WAIT_KINDS = {WAIT_TASK, WAIT_TICKET, WAIT_TIMER, WAIT_WEBHOOK, WAIT_EVENT}

@@ -133,8 +133,26 @@ async def test_cancel_and_list(make_daemon, clock, handoff, origin):
     assert d.store.get(a["parked_id"]).status == models.CANCELLED
     waiting = await d.list(status=models.WAITING)
     assert [x["parked_id"] for x in waiting] == [b["parked_id"]]
+    assert (await d.ping())["waiting"] == 1
     clock.advance(1000)
     assert await d.tick() == 1  # cancelled one is not woken
+
+
+async def test_cancel_claims_park_before_waiting_on_upstream(make_daemon, handoff, monkeypatch):
+    d = make_daemon(in_memory={"slow": object()})
+    out = await d.park(handoff, {"kind": "task", "server": "slow", "task_id": "task-1"})
+    attempted = []
+
+    async def cancel_upstream(parked, *, forget):
+        attempted.append((parked.id, parked.status, forget))
+        # A concurrent watcher must lose its wake claim while upstream cancellation runs.
+        completed = await d.watcher.complete(parked, models.DONE, {"finished": True})
+        assert not completed
+
+    monkeypatch.setattr(d.watcher, "cancel_upstream_task", cancel_upstream)
+    cancelled = await d.cancel(out["parked_id"])
+    assert cancelled["status"] == models.CANCELLED
+    assert attempted == [(out["parked_id"], models.WAITING, True)]
 
 
 async def test_temporary_upstream_connection_failure_is_retried(make_daemon, clock, handoff, monkeypatch):

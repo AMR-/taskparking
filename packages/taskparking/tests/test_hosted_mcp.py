@@ -8,6 +8,9 @@ our own routes living next to /mcp in one app.
 
 from __future__ import annotations
 
+import runpy
+from pathlib import Path
+
 import pytest
 
 fastmcp = pytest.importorskip("fastmcp")
@@ -67,6 +70,22 @@ async def test_hosted_mcp_rejects_missing_or_bad_tokens(hosted):
         with pytest.raises(Exception):  # 401 during the MCP handshake
             async with Client(url, auth=auth) as c:
                 await c.list_tools()
+
+
+async def test_hosted_check_supports_signed_completion_without_printing_the_capability(hosted, capsys):
+    d, url, alice, bob = hosted
+    d.cfg.webhook_receiver.require_signature = True
+    repo = Path(__file__).resolve().parents[3]
+    check = runpy.run_path(str(repo / "examples/hosted/check_hosted.py"))
+
+    await check["main"](url, alice, bob)
+
+    parks = d.store.list()
+    assert len(parks) == 1 and parks[0].status == "done"
+    output = capsys.readouterr().out
+    assert output.endswith("second user can't see it: OK\nOK\n")
+    assert parks[0].webhook_token and parks[0].webhook_token not in output
+    assert parks[0].webhook_secret and parks[0].webhook_secret not in output
 
 
 async def test_relay_job_events_are_signed_in_and_scoped(hosted):

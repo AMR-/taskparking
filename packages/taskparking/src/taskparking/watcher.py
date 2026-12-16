@@ -226,18 +226,23 @@ class Watcher:
         return await self._wake(p, shown, final, notify_success=False)
 
     async def cancel(self, parked_id: str) -> Parked:
+        """Cancel an active wait, without trying to undo a wake already claimed."""
         p = self.store.get(parked_id)
         if p is None:
             raise KeyError(parked_id)
-        await self.cancel_upstream_task(p)
+        # Claim cancellation before awaiting the upstream. Otherwise a watcher
+        # can claim the wake while the cancellation request is in flight.
         changed = self.store.transition(p.id, list(models.ACTIVE), models.CANCELLED, finalized_at=self.clock.now())
-        self.handles.pop(parked_id, None)
-        if changed and p.wait_kind == models.WAIT_EVENT:
-            self.end_event_subscription_bg(p)
+        if changed:
+            if p.wait_kind == models.WAIT_EVENT:
+                self.end_event_subscription_bg(p)
+            await self.cancel_upstream_task(p, forget=True)
         fresh = self.store.get(parked_id)
-        if changed and fresh is not None:
+        if fresh is None:
+            raise KeyError(parked_id)
+        if changed:
             self._notify_bg(fresh, models.CANCELLED)  # only if "cancelled" is in [notify].on
-        return fresh  # type: ignore[return-value]
+        return fresh
 
     async def cancel_upstream_task(self, p: Parked, *, forget: bool = False) -> None:
         handle = self.handles.pop(p.id, None) if forget else self.handles.get(p.id)

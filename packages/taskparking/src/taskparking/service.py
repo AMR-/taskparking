@@ -58,6 +58,16 @@ def systemd_user_available() -> bool:
     return r.stdout.strip() in ("running", "degraded", "starting")
 
 
+def _activate_service(argv: list[str], path: Path) -> None:
+    try:
+        subprocess.run(argv, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip() or f"exit status {exc.returncode}"
+        raise RuntimeError(f"wrote {path}, but {' '.join(argv)} failed: {detail}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"wrote {path}, but could not run {argv[0]}: {exc}") from exc
+
+
 def install(cfg: Config, relay: bool = False) -> Path:
     """Install the daemon (or, with relay=True, the laptop relay) as a user service."""
     label, unit, argv, description = _names(relay)
@@ -79,8 +89,9 @@ def install(cfg: Config, relay: bool = False) -> Path:
         with path.open("wb") as f:
             plistlib.dump(plist, f)
         path.chmod(0o600)  # may hold env values
+        # On first install there is no previous service to unload.
         subprocess.run(["launchctl", "unload", str(path)], capture_output=True)
-        subprocess.run(["launchctl", "load", "-w", str(path)], check=False)
+        _activate_service(["launchctl", "load", "-w", str(path)], path)
         return path
     if sys.platform.startswith("linux"):
         if not systemd_user_available():
@@ -103,8 +114,8 @@ def install(cfg: Config, relay: bool = False) -> Path:
             "Restart=on-failure\nRestartSec=5\n\n"
             "[Install]\nWantedBy=default.target\n"
         )
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(["systemctl", "--user", "enable", "--now", unit], check=False)
+        _activate_service(["systemctl", "--user", "daemon-reload"], path)
+        _activate_service(["systemctl", "--user", "enable", "--now", unit], path)
         return path
     raise RuntimeError("install-service supports macOS (launchd) and Linux (systemd --user); on Windows run `taskparking daemon` from Task Scheduler")
 

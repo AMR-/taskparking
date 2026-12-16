@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from taskparking import __version__, events_adapter, models, stdwebhooks
+from taskparking import watcher as watcher_mod
 from taskparking.clock import Clock, clock_from_env
 from taskparking.config import Config, UpstreamSpec, load_config
 from taskparking.contacts import ContactsError
@@ -32,11 +33,10 @@ from taskparking.notifier import Notifier
 from taskparking.store import Store, make_store
 from taskparking.tasks_adapter import task_id_of
 from taskparking.tenants import Tenants
-from taskparking.upstream import NotTaskCapable, UpstreamError, UpstreamManager
+from taskparking.upstream import NotTaskCapable, UpstreamError, UpstreamManager, normalize_result
 from taskparking.wakers import Registry, make_registry
 from taskparking.wakers.relay import RelayWaker
 from taskparking.wakers.targets import TargetWaker, platform_of
-from taskparking import watcher as watcher_mod
 from taskparking.watcher import Watcher
 from taskparking.webhook_receiver import WebhookReceiver
 
@@ -120,7 +120,7 @@ class Daemon:
         self.cfg = cfg or load_config()
         self.clock = clock or clock_from_env()
         self.store = store or make_store(self.cfg)
-        self.started_at = time.time()
+        self._started_monotonic = time.monotonic()
         self._cwds: set[str] = set()
         self._spec_cache: dict[str, UpstreamSpec] = {}
         self.upstream = UpstreamManager(
@@ -150,14 +150,19 @@ class Daemon:
     # -- upstream resolution ------------------------------------------------
 
     def resolve_upstream(self, name: str) -> UpstreamSpec | None:
-        if name in self._spec_cache:
-            return self._spec_cache[name]
-        # Miss: re-read the host configs (they may have changed since the cache was built).
+        if name not in self._spec_cache:
+            # A miss may be a server added since discovery last ran.
+            self._refresh_upstreams()
+        return self._spec_cache.get(name)
+
+    def _refresh_upstreams(self) -> None:
         merged: dict[str, UpstreamSpec] = {}
-        for cwd in sorted(self._cwds) or [None]:  # type: ignore[list-item]
-            merged.update(discover_all(self.cfg, cwd))
+        if self._cwds:
+            for cwd in sorted(self._cwds):
+                merged.update(discover_all(self.cfg, cwd))
+        else:
+            merged = discover_all(self.cfg, None)
         self._spec_cache = merged
-        return merged.get(name)
 
     def _note_cwd(self, cwd: str | None) -> None:
         if cwd and cwd not in self._cwds:
@@ -183,8 +188,8 @@ class Daemon:
         return {
             "pid": os.getpid(),
             "version": __version__,
-            "uptime_s": time.time() - self.started_at,
-            "waiting": len(self.store.list(status=models.WAITING, limit=10_000)),
+            "uptime_s": time.monotonic() - self._started_monotonic,
+            "waiting": self.store.count_by_status(models.WAITING),
             "wakers": self.wakers.names(),
             "webhook_receiver": (self.webhooks.base_url if self.webhooks is not None and self.webhooks.port else
                                  "disabled" if self.webhooks is None else "not started"),
@@ -194,8 +199,7 @@ class Daemon:
 
     async def discover(self, cwd: str | None = None) -> list[dict[str, Any]]:
         self._note_cwd(cwd)
-        self._spec_cache = {}
-        self.resolve_upstream("__refresh__")
+        self._refresh_upstreams()
         out = [s.redacted() for s in self._spec_cache.values()]
         out += [{"name": n, "kind": "in_memory"} for n in self.upstream.in_memory]
         return sorted(out, key=lambda d: d["name"])
@@ -359,11 +363,12 @@ class Daemon:
         try:
             st = await asyncio.wait_for(handle.wait(timeout=inline_wait_s), timeout=inline_wait_s + 5)
             status = str(getattr(st, "status", st))
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001 — treat any wait failure as "still working"
+        except Exception:  # noqa: BLE001
+            # The task was already started. A failed inline wait does not mean
+            # the task failed; park its ID so the watcher can check or reattach.
             status = "working"
         if status == "completed":
             res = await handle.result()
-            from taskparking.upstream import normalize_result
             return {"result": normalize_result(res), "parked": False}
         if status in ("failed", "cancelled"):
             return {"result": None, "parked": False, "error": f"upstream task {status}"}
@@ -393,17 +398,18 @@ class Daemon:
 
     async def wait(self, parked_id: str, max_seconds: float = 30.0, identity: Identity | None = None) -> dict[str, Any]:
         max_seconds = min(float(max_seconds), float(self.cfg.daemon.max_wait_seconds))
-        deadline = time.time() + max_seconds
+        deadline = time.monotonic() + max_seconds
         while True:
             p = self._get(parked_id, identity)
             if p.needs_input:
                 return {"still_waiting": False, **await self.resume(parked_id, identity)}
             if p.status not in models.POLLING:
                 return {"still_waiting": False, **p.public()}
-            if time.time() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return {"still_waiting": True, "parked_id": p.id, "status": p.status,
                         "hint": "Still running. Either call wait again, or stop and let the waker resume you."}
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(min(0.5, remaining))
 
     async def resume(self, parked_id: str, identity: Identity | None = None) -> dict[str, Any]:
         p = self._get(parked_id, identity)
@@ -779,13 +785,13 @@ def run_daemon(cfg: Config | None = None, foreground: bool = True) -> int:
 
 def spawn_detached(cfg: Config) -> None:
     cfg.home.mkdir(parents=True, exist_ok=True)
-    log_f = open(cfg.log_path, "ab")  # noqa: SIM115 — handed to the child
-    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": log_f, "stderr": log_f, "close_fds": True}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-    subprocess.Popen([sys.executable, "-m", "taskparking", "daemon"], **kwargs)
+    with cfg.log_path.open("ab") as log_f:
+        kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": log_f, "stderr": log_f, "close_fds": True}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, "-m", "taskparking", "daemon"], **kwargs)
 
 
 async def connect(cfg: Config, auto_start: bool | None = None, timeout: float = 8.0) -> IpcClient:
@@ -799,8 +805,8 @@ async def connect(cfg: Config, auto_start: bool | None = None, timeout: float = 
     if not (cfg.daemon.auto_start if auto_start is None else auto_start):
         raise DaemonUnavailable("taskparking daemon is not running (run `taskparking daemon` or `taskparking install-service`)")
     spawn_detached(cfg)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         await asyncio.sleep(0.25)
         try:
             await client.connect()

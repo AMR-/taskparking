@@ -1,20 +1,12 @@
 # Hosted TaskParking
 
-One TaskParking instance on a server, reachable over HTTPS, used at the
-same time by:
+Run a shared TaskParking daemon with `[hosted].enabled = true`. Remote MCP
+clients sign in over HTTPS. Laptop agents can use the same instance and run
+a local relay for session resumes and desktop notifications. Parks are
+scoped to the signed-in tenant and user.
 
-- **Copilot Studio agents** and **ChatGPT workspace agents** (and any
-  other MCP client), through an MCP connector with sign-in;
-- **laptop agents** (Claude Code, Codex, OpenCode), whose local
-  TaskParking front forwards to the hosted instance, with a small
-  **relay** on the laptop for wakes and desktop toasts.
-
-Every person sees one list of their own parks, whichever agent created
-them. A park can be resumed in the same chat, in a new chat ("what's
-waiting for me?"), or automatically (the hosted instance starts a new
-agent run when the result arrives).
-
-It is the same daemon as the local profile, with `[hosted] enabled = true`.
+To try the hosted endpoint without deploying, follow the
+[loopback quick start](../README.md#hosted).
 
 - [1. How it fits together](#1-how-it-fits-together)
 - [2. Run it](#2-run-it)
@@ -27,6 +19,8 @@ It is the same daemon as the local profile, with `[hosted] enabled = true`.
 - [9. Security](#9-security)
 - [10. Storage and several instances](#10-storage-and-several-instances)
 - [11. Operations](#11-operations)
+- [Provisioning accounts with the admin API](#provisioning-accounts-with-the-admin-api)
+- [Stored wake targets and notification routes](#stored-wake-targets-and-notification-routes)
 
 ## 1. How it fits together
 
@@ -65,14 +59,23 @@ What happens when a park finishes:
 
 ### 2.1 Single company, tokens only (simplest start)
 
-On the server (any Linux VM), from a checkout:
+On the server, from a checkout, create a state directory owned by the account
+that will run the daemon. This example uses a directory under that account's home:
 
 ```bash
-uv sync --package taskparking
-export TASKPARKING_HOME=/srv/taskparking
-mkdir -p $TASKPARKING_HOME
-cp deploy/hosted/config.toml $TASKPARKING_HOME/config.toml
-# edit: public_url, and set auth = "tokens" and delete the [hosted.oidc] block for now
+uv sync --frozen
+export TASKPARKING_HOME="$HOME/.taskparking-hosted"
+install -d -m 700 "$TASKPARKING_HOME"
+if [ ! -e "$TASKPARKING_HOME/config.toml" ]; then
+  cp deploy/hosted/config.toml "$TASKPARKING_HOME/config.toml"
+fi
+```
+
+In that config, set `host = "127.0.0.1"`, `auth = "tokens"`, and `public_url`
+to your HTTPS origin. Remove the `[hosted.oidc]` section for this deployment.
+Then create a user token and start the daemon:
+
+```bash
 uv run taskparking token create --user alex@example.com --email alex@example.com --label "alex laptop"
 uv run taskparking daemon --foreground
 ```
@@ -96,11 +99,26 @@ The default tenant (company id) for tokens is `[hosted].default_tenant`
   [`deploy/hosted/config.toml`](../deploy/hosted/config.toml); secrets from
   an env file ([`taskparking.env.example`](../deploy/hosted/taskparking.env.example)).
 
+From the repository root, copy the templates:
+
+```bash
+CONTAINER_CONFIG="$HOME/.taskparking-container"
+mkdir -p "$CONTAINER_CONFIG"
+cp -n deploy/hosted/config.toml "$CONTAINER_CONFIG/config.toml"
+cp -n deploy/hosted/taskparking.env.example "$CONTAINER_CONFIG/taskparking.env"
+chmod 600 "$CONTAINER_CONFIG/taskparking.env"
+```
+
+In the copied config, set `public_url` to your public HTTPS origin. For
+token-only sign-in, set `auth = "tokens"` and remove `[hosted.oidc]`.
+Otherwise, fill in the OIDC settings and the environment variables they use.
+Then build and start the container:
+
 ```bash
 docker build -f deploy/hosted/Dockerfile -t taskparking .
 docker run -d --name taskparking -p 127.0.0.1:8000:8000 \
-  -v taskparking-data:/data -v $PWD/my-config.toml:/data/config.toml:ro \
-  --env-file taskparking.env taskparking
+  -v taskparking-data:/data -v "$CONTAINER_CONFIG/config.toml:/data/config.toml:ro" \
+  --env-file "$CONTAINER_CONFIG/taskparking.env" taskparking
 docker exec -it taskparking taskparking token create --user alex@example.com --email alex@example.com
 ```
 
@@ -127,15 +145,17 @@ stateless_http = true
 Terminate TLS in front of the daemon and bind it to 127.0.0.1. With Caddy
 ([`deploy/hosted/Caddyfile`](../deploy/hosted/Caddyfile)):
 
-```
+```caddyfile
 tp.example.com {
+	respond /admin* 404
 	reverse_proxy 127.0.0.1:8000 {
 		flush_interval -1
 	}
 }
 ```
 
-With nginx: `proxy_http_version 1.1`, `proxy_buffering off`,
+If you use another public proxy, block `/admin*` there too. With nginx,
+set `proxy_http_version 1.1`, `proxy_buffering off`,
 `proxy_read_timeout 90s` (relay long-polls are 25 s; MCP calls up to 45 s),
 and forward `X-Forwarded-*`.
 
@@ -153,7 +173,7 @@ other people's parks look exactly like missing ones.
 
 Made with `taskparking token create --user <id> [--tenant <company>] [--email ...]`.
 Stored as SHA-256 hashes in the configured SQLite or Postgres store. Existing
-`~/.taskparking/tokens.json` tokens are imported once per database, without
+`tokens.json` files in `TASKPARKING_HOME` are imported once per database, without
 changing the file or replacing token IDs. After import, create, list, and
 revoke tokens against the store; editing the old file has no effect. Revoked
 tokens and suspended users get HTTP 403. Used by:
@@ -235,13 +255,14 @@ both kinds of sign-in see the same park list (and `--user` the person's
 
 ## 5. Companies (tenants)
 
-A tenant is whatever identifies the company: Entra's directory id, or the
-`--tenant` of an API token. One company needs no setup. To serve several
-companies from one instance, give each a folder:
+A tenant identifies the company: Entra's directory ID or the `--tenant` of
+an API token. To configure per-company contacts and wakes, add these files
+under `$TASKPARKING_HOME/tenants/` (`~/.taskparking/tenants/` if the home
+is unset, or `[hosted].tenants_dir` if configured):
 
 ```
-~/.taskparking/tenants/<tenant id>/contacts.yaml   who to notify (replaces the main contacts file)
-~/.taskparking/tenants/<tenant id>/wakers.toml     [notify] default / on / routes, and [targets.*]
+<tenant id>/contacts.yaml   contacts (replaces the main contacts file)
+<tenant id>/wakers.toml     [notify] defaults, events and routes, plus [targets.*]
 ```
 
 The main config is shared by everyone (keep company-specific URLs and
@@ -257,10 +278,11 @@ taskparking notify-test --tenant <id> me
 
 ## 6. Wake targets
 
-A target starts a new agent run when a park finishes (experience 3:
-"automatically"). Define them in `[targets.<name>]` (shared) or a tenant's
-`wakers.toml`; a park names one with `waker = "<name>"`. Cloud agents see
-the available names in `parking_status`.
+A wake target starts an agent run or sends a webhook when a park finishes.
+Define targets in `[targets.<name>]` in the shared config, in a tenant's
+`wakers.toml`, or through the [Admin API](#provisioning-accounts-with-the-admin-api).
+A park selects a target by name with `waker = "<name>"`. See `parking_status`
+for the available names.
 
 ### 6.1 Copilot Studio (through Power Automate)
 
@@ -269,7 +291,8 @@ the available names in `parking_status`.
    Request body schema:
 
    ```json
-   {"type": "object", "properties": {"park_id": {"type": "string"}, "outcome": {"type": "string"},
+   {"type": "object", "properties": {"event": {"type": "string"},
+    "park_id": {"type": "string"}, "outcome": {"type": "string"},
     "label": {"type": "string"}, "message": {"type": "string"}, "user": {"type": "string"},
     "email": {"type": "string"}, "tenant": {"type": "string"}}}
    ```
@@ -357,10 +380,10 @@ hosted instance instead of the local daemon.
 behind NAT). It subscribes to the hosted connector's MCP Events stream
 (`taskparking.relay_job` on `/mcp`, push, or poll if push isn't available)
 with its API token. Each event means "a job is queued for you"; the relay
-then claims jobs from `/relay/jobs`, where each is handed out once. It also
+then claims jobs from `/relay/jobs`. It also
 claims at startup and every `[relay].sweep_seconds` (60), so a missed event
-costs at most a minute. If the event stream is down, or fastmcp-events isn't
-installed, it long-polls `/relay/jobs` instead and tries the stream again
+is picked up on a subsequent sweep. If the event stream is down, the relay
+long-polls `/relay/jobs` instead and tries the stream again
 later; `[relay].transport = "longpoll"` skips the stream. On the server,
 `[hosted].relay_event_poll_ms` (5000) is how often an open stream checks
 for new jobs. It runs:
@@ -426,8 +449,9 @@ instructions block so agents behave the same either way.
 
 ## 9. Security
 
-- **Sign-in on everything** except `/healthz`, the receiver document and
-  `/webhook/<token>` (the token is a per-park 192-bit capability). Each
+- **Application access.** MCP, RPC, and relay calls require sign-in by default.
+  `/healthz` and receiver discovery are public, and `/webhook/<token>` uses a
+  per-park 192-bit capability. Each
   webhook park also has its own `whsec_` secret: deliveries in the MCP
   Events format must carry a valid Standard Webhooks signature and be
   under 5 minutes old. `[webhook_receiver].require_signature = true`
@@ -468,8 +492,9 @@ dsn = "${TASKPARKING_PG_DSN}"     # postgresql://taskparking:...@db:5432/taskpar
 ```
 
 Install with `uv sync --package taskparking --extra postgres`. Tables are
-created on first start; stores from older versions migrate in place, but there's no
-SQLite → Postgres copy tool yet (start fresh, or finish old parks first).
+created on first start. Schema upgrades apply in place. Switching between
+SQLite and PostgreSQL does not transfer data; start with an empty store
+after finishing or exporting any parks you need.
 
 Set `[store].retention_days` to a positive integer to prune done, failed,
 expired, and cancelled parks and their notification records and park-linked
@@ -478,7 +503,8 @@ measured from finalization (or the wake/creation timestamp on older records).
 Open parks and retryable wake failures are kept. Default `0` keeps everything.
 
 With several instances: every instance runs the watcher; compare-and-swap
-transitions keep each park to exactly one wake. Keep `stateless_http = true`.
+transitions prevent multiple watchers from claiming the same wake attempt.
+Keep `stateless_http = true`.
 FastMCP's OAuth proxy keeps client registrations and tokens in its own
 storage (an encrypted disk store by default), which is per instance; for
 several instances with `oidc`, configure FastMCP's `client_storage` to a
@@ -563,7 +589,9 @@ management, and simulate webhook delivery. They don't make a public webhook call
 
 #### Try the API with curl
 
-From the repository root, in terminal 1:
+Use Bash for the commands below. The curl examples require curl 7.82 or
+later; the optional webhook step also uses `jq`. From the repository root,
+in terminal 1:
 
 ```bash
 uv sync

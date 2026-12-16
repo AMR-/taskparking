@@ -3,9 +3,6 @@
 The daemon executes only locally configured or built-in templates. Model- or
 upstream-supplied strings are substituted into placeholders as single argv
 tokens, never re-parsed by a shell.
-
-Default templates were verified 2026-12-03 against megamen32/agent-resume and
-the vendors' CLI docs. Re-verify when you upgrade an agent.
 """
 
 from __future__ import annotations
@@ -23,16 +20,14 @@ from taskparking.config import home
 from taskparking.wakers.base import PendingWake, WakeContext, Waker
 
 DEFAULT_TEMPLATES: dict[str, str] = {
-    # Claude Code: headless resume of a specific session. Note: `claude -p` gets no MCP Tasks,
-    # so the resumed session relies on TaskParking's `resume` tool, which is exactly the point.
+    # Claude Code: the headless session retrieves the stored outcome with
+    # TaskParking's resume tool; it does not need to negotiate MCP Tasks itself.
     "claude": "claude --print --resume {session} {prompt}",
     "claude_no_session": "claude --print --continue {prompt}",
-    # Codex: `-C` must come BEFORE `resume` to set the working directory.
+    # Codex: `-C` belongs to `exec`, before the `resume` subcommand.
     "codex": "codex exec -C {cwd} resume {session} {prompt}",
     "codex_no_session": "codex exec -C {cwd} resume --last {prompt}",
-    # OpenCode
-    # OpenCode: `opencode run` is the headless form. (`opencode --session X --prompt P` opens the TUI,
-    # which can't run under the daemon.)
+    # OpenCode: `opencode run` is headless; `opencode --session ... --prompt ...` opens the TUI.
     "opencode": "opencode run --session {session} {prompt}",
     "opencode_no_session": "opencode run --continue {prompt}",
 }

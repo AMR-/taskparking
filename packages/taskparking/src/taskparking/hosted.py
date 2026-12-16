@@ -280,7 +280,7 @@ def build_mcp(daemon: "Daemon", cfg: Config, tokens: StoredTokens) -> Any:
 
     @mcp.tool
     async def cancel_parked(parked_id: str) -> dict[str, Any]:
-        """Cancel one of your parked items."""
+        """Cancel one of your active waits. Does not stop an in-progress wake."""
         return await run("cancel", parked_id=parked_id)
 
     @mcp.tool

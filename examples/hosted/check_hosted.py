@@ -14,9 +14,13 @@ import asyncio
 import getpass
 import json
 import sys
+import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 from fastmcp import Client
+
+from taskparking.stdwebhooks import new_message_id, signed_headers
 
 NOTE = """## Original request
 Check that hosted TaskParking works.
@@ -39,6 +43,43 @@ def data(res):
     return d if d is not None else res.structured_content
 
 
+def complete_park(url: str, secret: str | None) -> int:
+    completion = {"status": "done", "result": {"ok": True}}
+    if secret:
+        message_id = new_message_id()
+        body = json.dumps({
+            "eventId": message_id,
+            "name": "ticket.finished",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "data": completion,
+        }).encode()
+        headers = signed_headers(secret, message_id, body)
+    else:
+        body = json.dumps(completion).encode()
+        headers = {"Content-Type": "application/json"}
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise SystemExit(f"FAIL: completion webhook returned HTTP {exc.code}.") from None
+    except (urllib.error.URLError, TimeoutError):
+        raise SystemExit("FAIL: could not reach the completion webhook. Check [hosted].public_url.") from None
+
+
+async def wait_for_result(client: Client, parked_id: str) -> dict:
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                result = data(await client.call_tool("resume", {"parked_id": parked_id}))
+                if result["status"] not in {"waiting", "waking"}:
+                    return result
+                await asyncio.sleep(0.25)
+    except TimeoutError:
+        raise SystemExit(f"FAIL: {parked_id} did not finish within 15 seconds of the webhook POST.") from None
+
+
 async def main(url: str, token: str, other: str | None) -> None:
     async with Client(url, auth=token) as c:
         tools = sorted(t.name for t in await c.list_tools())
@@ -49,21 +90,22 @@ async def main(url: str, token: str, other: str | None) -> None:
         out = data(await c.call_tool("park", {"handoff": NOTE, "wait_on": {"kind": "webhook"},
                                               "label": "Hosted check", "notify": ["log"]}))
         pid, hook = out["parked_id"], out.get("webhook_url")
-        print("parked:", pid, "webhook_url:", hook)
+        print("parked:", pid)
         if not hook:
-            raise SystemExit("no webhook_url: is [hosted].public_url set?")
-        req = urllib.request.Request(hook, data=json.dumps({"status": "done", "result": {"ok": True}}).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as r:
-            print("webhook:", r.status, r.read().decode())
-        await asyncio.sleep(1)
-        res = data(await c.call_tool("resume", {"parked_id": pid}))
-        print("resume:", res["status"], res["result"])
-        assert res["status"] == "done" and res["result"] == {"ok": True}, res
+            raise SystemExit("FAIL: no completion webhook URL. Check [hosted].public_url.")
+        print("webhook:", await asyncio.to_thread(complete_park, hook, out.get("webhook_secret")))
+        res = await wait_for_result(c, pid)
+        if res["status"] != "done" or res.get("result") != {"ok": True}:
+            raise SystemExit(f"FAIL: {pid} ended with status {res['status']!r} or an unexpected result.")
+        print("resume: done", res["result"])
     if other:
         async with Client(url, auth=other) as c:
+            other_status = data(await c.call_tool("parking_status", {}))
+            if all(other_status["you"][key] == st["you"][key] for key in ("tenant", "user")):
+                raise SystemExit("FAIL: the isolation check needs a token for a different account.")
             r = await c.call_tool("resume", {"parked_id": pid}, raise_on_error=False)
-            assert r.is_error, "the second user could read the first user's park!"
+            if not r.is_error:
+                raise SystemExit("FAIL: the second user could read the first user's park.")
             print("second user can't see it: OK")
     print("OK")
 

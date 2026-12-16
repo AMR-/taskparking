@@ -143,10 +143,11 @@ def discover_codex_project(cwd: str | None) -> dict[str, UpstreamSpec]:
 
 
 def _opencode_block(data: dict[str, Any], source: str) -> dict[str, UpstreamSpec]:
-    """"mcp": { "name": { "type": "local", "command": ["cmd", "arg"], "environment": {...} },
-                "name2": { "type": "remote", "url": "...", "headers": {...} } }"""
+    """Read local commands and remote URLs from either OpenCode MCP layout."""
     out: dict[str, UpstreamSpec] = {}
     block = data.get("mcp") or {}
+    if not isinstance(block, dict):
+        return out
     if isinstance(block.get("servers"), dict):  # OpenCode v2: names live under mcp.servers
         block = block["servers"]
     for name, spec in block.items():
@@ -154,8 +155,13 @@ def _opencode_block(data: dict[str, Any], source: str) -> dict[str, UpstreamSpec
             continue
         if spec.get("enabled") is False or spec.get("disabled") is True:
             continue
-        if spec.get("type") == "remote" or spec.get("url"):
-            out[name] = UpstreamSpec(name=name, url=spec.get("url"), headers=dict(spec.get("headers", {})), source=source)
+        url = spec.get("url")
+        if spec.get("type") == "remote" or url:
+            if not isinstance(url, str) or not url.strip():
+                continue
+            headers = spec.get("headers") or {}
+            if isinstance(headers, dict):
+                out[name] = UpstreamSpec(name=name, url=url, headers=dict(headers), source=source)
         else:
             cmd = spec.get("command")
             env = dict(spec.get("environment", {}))

@@ -1,13 +1,12 @@
-# two-hop: orchestrator prompt
+# MCP Tasks smoke-test prompt
 
 Give this prompt to an agent connected to `taskparking`. TaskParking must
 be able to reach `slow-experiment` as an upstream; the agent doesn't need
 to connect to it directly. See the [manual smoke test](../../CONTRIBUTING.md#manual-mcp-tasks-smoke-test)
 if you're starting the server and agent yourself.
 
-The point: after the wake, the agent must *use* the result (write it to a
-file). The smoke test asserts the file, so a bad handoff note fails the test
-even if the waker fired.
+The test passes when the resumed agent records the result in
+`alpha.result.json`. A wake alone is not sufficient.
 
 ## Prompt
 

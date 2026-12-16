@@ -1,6 +1,7 @@
-"""Regression tests: one per bug found and fixed."""
+"""Regressions across daemon, configuration, and platform integrations."""
 
 import asyncio
+import subprocess
 
 import pytest
 
@@ -246,3 +247,28 @@ def test_install_service_without_systemd_explains(monkeypatch, cfg):
     monkeypatch.setattr(service, "_in_wsl", lambda: True)
     with pytest.raises(RuntimeError, match="wsl.conf"):
         service.install(cfg)
+
+
+@pytest.mark.parametrize(("platform", "command"), [("linux", "systemctl"), ("darwin", "launchctl")])
+def test_install_service_reports_activation_failure(monkeypatch, cfg, tmp_path, platform, command):
+    from taskparking import service
+
+    commands = []
+
+    def run(argv, *, capture_output=False, text=False, check=False):
+        commands.append(argv)
+        if check:
+            raise subprocess.CalledProcessError(1, argv, stderr="permission denied by service manager")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(service.sys, "platform", platform)
+    monkeypatch.setattr(service, "systemd_user_available", lambda: True)
+    monkeypatch.setattr(service.subprocess, "run", run)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(service.Path, "home", lambda: tmp_path)
+    with pytest.raises(RuntimeError, match=rf"wrote .*{command}.*permission denied by service manager"):
+        service.install(cfg)
+    if platform == "linux":
+        assert commands == [["systemctl", "--user", "daemon-reload"]]
+    else:
+        assert [args[1] for args in commands] == ["unload", "load"]

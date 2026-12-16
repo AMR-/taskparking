@@ -1,13 +1,10 @@
 # taskparking-server
 
-One implementation of the [TaskParking ticket convention](../../docs/SERVER_CONVENTION.md),
-for servers whose slow work runs inside the server process. If your work
-already lives elsewhere (a database, a queue, a human answering in chat),
-implementing the convention directly is usually simpler, and the callback
-and event pieces below still work with your own storage; check either way
-with `taskparking check-server`.
+Expose slow work as an MCP Task and as durable tickets with the same async
+function. The library implements the [TaskParking ticket convention](../../docs/SERVER_CONVENTION.md)
+and runs independently of the TaskParking daemon.
 
-Helper library for MCP server authors. From one async function it gives you:
+`Parkable` provides:
 
 1. A `task=True` tool (MCP Tasks extension, via fastmcp-tasks) for hosts
    that speak Tasks.
@@ -26,7 +23,8 @@ Helper library for MCP server authors. From one async function it gives you:
 5. `TASKPARKING_WATCHER=1` handling: a helper to fail fast instead of
    prompting when TaskParking's daemon is the caller.
 
-With your own storage, use the pieces directly:
+If an external queue or database already manages your work, implement the
+ticket convention against that store and use the callback and event helpers directly:
 `send_ticket_callback(url, secret, check_response, finished_at)` when a
 ticket finishes, and `add_ticket_events(events_extension, store)` with a
 `store` that implements `FinishedTickets` (`finished_head()` and
@@ -50,6 +48,6 @@ your agent's instance is still working on. If the owner dies, the next
 `check_ticket` from another instance claims the ticket and calls your
 `recover` hook (or re-runs it with `rerun_on_restart=True`).
 
-Full guide: [docs/USAGE.md §9](../../docs/USAGE.md#9-for-mcp-server-authors-taskparking-server).
-
-This package never depends on the `taskparking` core.
+See the [server library guide](../../docs/USAGE.md#9-for-mcp-server-authors-taskparking-server)
+or use [`taskparking check-server`](../../docs/SERVER_CONVENTION.md#checking-a-server)
+to verify an implementation.

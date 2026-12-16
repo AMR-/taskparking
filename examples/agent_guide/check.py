@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check that an agent behaved correctly in an agent_guide scenario.
+"""Check the recorded outcomes for an agent_guide scenario.
 
-Reads TaskParking's store directly (read-only) and, with --work-dir, the
-artifacts a scenario asked for. Prints PASS/FAIL per assertion; exit 1 on
-any failure. --json for a machine-readable report.
+Reads the SQLite store from this checkout in read-only mode and, with
+--work-dir, checks output files. It does not inspect the agent transcript.
+Prints PASS/FAIL per check; exit 1 on failure. Use --json for structured output.
 
   uv run python examples/agent_guide/check.py --scenario ticket_park --since 15m --work-dir .
 """
@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,9 +34,10 @@ def load_parks(since_s: float) -> list[dict[str, Any]]:
     p = store_path()
     if not p.exists():
         return []
-    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM parked WHERE created_at >= ? ORDER BY created_at", [time.time() - since_s]).fetchall()
+    with closing(sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM parked WHERE created_at >= ? ORDER BY created_at, id",
+                            [time.time() - since_s]).fetchall()
     out = []
     for r in rows:
         d = dict(r)
@@ -150,7 +152,8 @@ def two_parallel(r: Report, parks, work: Path | None) -> None:
         note_checks(r, p)
     r.check("notes are distinct", (a.get("handoff") or "").strip() != (b.get("handoff") or "").strip())
     r.check("neither park was cancelled", all(p["status"] != "cancelled" for p in (a, b)), f"{a['status']}, {b['status']}")
-    r.check("job A finished first", a["status"] == "done" and (b["status"] in ("done", "waiting", "waking")),
+    r.check("the first park is done and the second hasn't failed",
+            a["status"] == "done" and b["status"] in ("done", "waiting", "waking"),
             f"{a['status']}, {b['status']}")
 
 

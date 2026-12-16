@@ -1,9 +1,8 @@
-# Deploying TaskParking
+# Installing and operating TaskParking
 
-This guide covers installing TaskParking, wiring it into each agent, running
-the daemon, configuring wakers and the inbound webhook receiver, and fixing
-things when they go wrong. For what the tools do, see [USAGE.md](USAGE.md).
-For tests, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+Use this guide to set up TaskParking on your machine, run it as a service,
+or troubleshoot wakes. For a shared server, use the [hosting guide](HOSTED.md).
+For your first park, see the [README quick start](../README.md#quick-start).
 
 - [1. What gets installed](#1-what-gets-installed)
 - [2. Prerequisites](#2-prerequisites)
@@ -20,8 +19,6 @@ For tests, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 - [13. Troubleshooting](#13-troubleshooting)
 - [14. Security notes](#14-security-notes)
 - [15. Local mode vs hosted mode](#15-local-mode-vs-hosted-mode)
-
----
 
 ## 1. What gets installed
 
@@ -55,19 +52,16 @@ Version notes that matter:
 - **Claude Code ≥ 2.1.154** passes `CLAUDE_CODE_SESSION_ID` to stdio MCP
   servers, which is how TaskParking learns the session to resume. Older
   versions fall back to scanning `~/.claude/projects/` (less reliable).
-- **Claude Code ≥ 2.1.304** speaks MCP Tasks itself in interactive
-  sessions. TaskParking passes task handles straight through in that case.
-  Headless `claude -p` runs, which is what the command waker uses, never get
-  Tasks, so they rely on TaskParking.
+- If your MCP client supports Tasks, you can invoke a Tasks-enabled upstream
+  directly for work you want to keep in that client. Use TaskParking's `call`
+  when you want the daemon to persist the wait and handle wake-up.
 
 ## 3. Install
 
-### 3.1 From a clone (recommended until it's on PyPI)
-
 ```bash
-git clone <your-repo-url> taskparking
+git clone https://github.com/AMR-/taskparking.git
 cd taskparking
-uv sync            # creates .venv with both packages (editable) and test deps
+uv sync --frozen
 uv run taskparking --version
 ```
 
@@ -75,69 +69,12 @@ Then use `uv --project /abs/path/to/taskparking run taskparking …` in
 agent configs. `--project` selects the checkout's Python environment without
 changing the agent's working directory, which TaskParking uses for discovery.
 
-### 3.1a What uv installs, and where
-
-[uv](https://docs.astral.sh/uv/) is a single-binary Python project
-manager. It replaces `pip`, `venv` and `pyenv` for this repo. It does **not**
-install packages machine-wide or need `sudo`:
-
-| what | where | shared? |
-|---|---|---|
-| the `uv` binary | `~/.local/bin/uv` (official installer) | per user |
-| this project's environment | `taskparking/.venv/` | this checkout only |
-| downloaded packages (cache, hard-linked into `.venv`) | `~/.cache/uv` | per user; safe to delete |
-| a Python interpreter, if none ≥ 3.11 is found | `~/.local/share/uv/python` | per user |
-
-`uv sync` creates `.venv` inside the checkout and installs both packages
-into it. Your other environments (micromamba, conda, pyenv, system Python)
-are untouched, and it doesn't use them either.
-
-To keep **everything** inside the checkout (no cache or interpreter in your
-home directory):
-
-```bash
-cd taskparking
-export UV_CACHE_DIR="$PWD/.uv/cache" UV_PYTHON_INSTALL_DIR="$PWD/.uv/python"
-uv sync
-```
-
-Deleting the checkout then removes every trace except the uv binary.
-
-To use a Python you already have (for example from a micromamba env)
-instead of letting uv pick or download one:
-
-```bash
-uv sync --python "$(micromamba run -n myenv which python)"
-```
-
-At runtime, agents start TaskParking with `uv --project <checkout> run …`,
-which reuses `.venv` and downloads nothing once `uv sync` has run. If you'd
-rather agents didn't invoke uv at all, point them straight at the
-environment's entry point: `<checkout>/.venv/bin/taskparking serve`.
-
-### 3.2 Straight from git, no clone
-
-```bash
-uvx --from "git+https://github.com/<you>/taskparking#subdirectory=packages/taskparking" taskparking --version
-```
-
-Use the same `uvx --from … taskparking serve` as the agent's MCP command.
-uvx caches the environment; pass `--refresh` to pick up new commits.
-
-### 3.3 Pin FastMCP
-
-`pyproject.toml` allows `fastmcp>=4,<5`. Once the test suite passes on your
-machine, pin the exact versions you tested:
-
-```bash
-uv pip show fastmcp fastmcp-tasks | grep -E '^(Name|Version)'
-# then in packages/taskparking/pyproject.toml and packages/taskparking-server/pyproject.toml:
-#   "fastmcp==4.x.y", "fastmcp-tasks==4.x.y"
-uv lock && uv sync
-```
-
-The project pins both packages in two files on purpose: the server helper
-publishes separately and must not pull in the core.
+This installs both workspace packages in the checkout's `.venv` using the
+committed lockfile. It does not install packages system-wide. uv may cache
+packages and download a compatible Python interpreter in your user directory;
+use `uv sync --frozen --python /path/to/python` to select an existing one.
+To launch without uv, point your client at `<checkout>/.venv/bin/taskparking serve`
+(`.venv\Scripts\taskparking.exe` on Windows).
 
 ## 4. Register with your agents
 
@@ -201,14 +138,7 @@ The older `--full-auto` flag is deprecated in favour of
 
 ### 4.3 OpenCode
 
-With the CLI (add `--global` for every project):
-
-```bash
-opencode mcp add taskparking -- uv --project /abs/path/to/taskparking run taskparking serve
-opencode mcp add delay-server --url https://delay.example.com/mcp
-```
-
-Or in `./opencode.json` (project) or `~/.config/opencode/opencode.json`
+In `./opencode.json` (project) or `~/.config/opencode/opencode.json`
 (global). The shape depends on the major version:
 
 ```jsonc
@@ -570,9 +500,10 @@ url = "https://n8n.example.com/webhook/taskparking"
 secret = "${TASKPARKING_WEBHOOK_SECRET}"
 ```
 
-Body: `{"event": "taskparking.park.completed", "outcome", "parked", "prompt", "sent_at"}`.
-Header `X-TaskParking-Signature: sha256=<hex HMAC-SHA256 of the raw body>`.
-Verify it on the receiving side like this:
+The JSON body contains `event` (`taskparking.park.completed`), `outcome`,
+`parked` (the park object), `prompt`, and `sent_at` (Unix seconds). If a
+secret is configured, the request carries `X-TaskParking-Signature`.
+Verify it against the raw body on the receiving side:
 
 ```python
 import hmac, hashlib
@@ -583,9 +514,9 @@ def ok(secret: str, body: bytes, header: str) -> bool:
 
 ### 8.4 Waker failures
 
-If a waker raises (the command exits non-zero within the grace period, or
-the webhook returns ≥ 300), the park becomes **`wake_failed`**. The result
-is kept and `resume` works. Fix the cause, then:
+If a wake fails (for example, the command exits nonzero or the webhook
+doesn't return 2xx), the park becomes **`wake_failed`**. The result is kept
+and `resume` works. Fix the cause, then:
 
 ```bash
 uv run taskparking retry-wake P-xxxxxx
@@ -712,7 +643,7 @@ configured contacts (a desktop toast by default); if you see `PASS` but no
 toast, run the `taskparking notifications` command the script prints.
 Add `--no-notify` to check only the daemon and timer.
 
-To try it with an agent, use the [README quick start](../README.md#quick-start-about-five-minutes).
+To try it with an agent, use the [README quick start](../README.md#quick-start).
 For more thorough checks, including the test suite, real-agent smoke tests,
 and the hosted MCP endpoint, see [CONTRIBUTING.md](../CONTRIBUTING.md#testing-paths).
 
@@ -727,12 +658,15 @@ Everything lives under `TASKPARKING_HOME` (default `~/.taskparking`):
 | `daemon.sock` / `daemon.port` | front ↔ daemon socket |
 | `daemon.lock` | single-daemon lock (an OS file lock, released automatically if the daemon dies) |
 | `service.env` | environment for the systemd service, mode 600 (Linux, after `install-service`) |
-| `daemon.log` | daemon log (auto-started); services also log here |
+| `daemon.log` | daemon log for auto-started daemons and macOS launchd services |
 | `wakes/*.log` | output of each command-waker run |
 | `contacts.yaml` | your contacts, if `[notify].contacts_file` points here ([NOTIFICATIONS.md](NOTIFICATIONS.md)) |
 | `tokens.json` | optional legacy token file, imported once into the configured store ([HOSTED.md](HOSTED.md)) |
 | `tenants/<id>/` | hosted, several companies: per-company `contacts.yaml` and `wakers.toml` |
-| `relay.log` | laptop relay log (macOS service) |
+| `relay.log` | laptop relay log for macOS launchd services |
+
+On Linux, use `journalctl --user -u taskparking` for the daemon service
+and `journalctl --user -u taskparking-relay` for the relay service.
 
 Set `TASKPARKING_LOG=DEBUG` before starting the daemon for verbose logs.
 Results are stored in plain text in `parked.sqlite`, so treat that file as
@@ -743,14 +677,13 @@ sensitive if your upstreams return sensitive data.
 Upgrade:
 
 ```bash
-cd taskparking && git pull && uv sync
+cd taskparking && git pull --ff-only && uv sync --frozen
 uv run taskparking stop          # next call auto-starts the new version
 # or, with the service: re-run install-service (also refreshes PATH)
 ```
 
-The store schema is created with `CREATE TABLE IF NOT EXISTS`. v0.x makes
-no migration promises; check release notes before upgrading with parks in
-flight.
+Back up the configured store before upgrading. Existing databases migrate
+in place on startup; keep the backup until you've verified your parks.
 
 Uninstall:
 
@@ -770,7 +703,7 @@ rm -rf ~/.taskparking                     # deletes all parks
 | "unknown upstream 'x'" on park | server isn't in a config the daemon reads, or TaskParking started in the wrong directory | Check discovery from the agent's project and use `uv --project` in the TaskParking launch command (see §7.1) |
 | Park stuck in `waiting` | upstream unreachable (check `last_error` in `resume`), or the ticket is genuinely pending | `taskparking resume <id>`; `daemon.log` shows backoff messages |
 | Park in `blocked_auth` | daemon couldn't spawn or authenticate to the upstream | §7.4 |
-| Park `done` but the agent never resumed | waker is `notify` (it only notifies), or the command waker failed after its grace period | check the `waker` field; read `wakes/<id>-*.log` |
+| Park `done` but the agent never resumed | the waker may only notify, or the wake command may have exited without doing the handoff work | check the configured waker and read `wakes/<id>-*.log` if a command ran |
 | Park `wake_failed` | waker raised | read `last_error`, fix, `taskparking retry-wake <id>` |
 | Command waker: "origin agent unknown" | front couldn't identify the agent | run `taskparking whoami` from the agent's shell tool; pass `origin_agent` to `park` |
 | Command waker: `claude`/`codex` not found | service `PATH` lacks the CLI | re-run `install-service` from a shell where `which claude` works |
@@ -779,7 +712,7 @@ rm -rf ~/.taskparking                     # deletes all parks
 | Webhook POST returns 401 | `secret` set but signature missing or computed over different bytes | sign the exact bytes you send (§9.4) |
 | Webhook POST returns 409 | already delivered, cancelled or expired | `taskparking resume <id>` |
 | "handoff note looks like it contains a secret" | the secret detector matched | remove the credential; notes are plain text |
-| `call` parks fail after a daemon restart with `reattach_unsupported` | fastmcp-tasks isn't installed in the daemon's environment | `uv sync` (it's a dependency); then re-run the `call` |
+| `call` parks fail after a daemon restart with `reattach_unsupported` | the daemon can't import the Tasks request models | check that the daemon uses the synced checkout environment, then restart it |
 | a `call` park expired early with "ttlMs ran out" | the upstream server gave its task a short lifetime | ask the server's author for a longer `ttlMs`, or re-run the work |
 
 ## 14. Security notes
@@ -812,9 +745,9 @@ rm -rf ~/.taskparking                     # deletes all parks
 - **Origin fields are validated.** Session ids and agent names that reach the
   command waker are checked against a strict pattern, so a model (or an
   injected upstream result steering a model) can't turn them into CLI flags.
-- **Desktop notifications never execute text.** The notification body
-  (which previews upstream results) is passed to `osascript`, `notify-send`
-  and PowerShell as data, never spliced into a script.
+- **Desktop notifications treat message text as data.** TaskParking passes
+  the notification text to the platform's notification mechanism without
+  evaluating it as a command.
 - **Webhook URLs are capabilities.** Anyone holding one can complete that
   park. Once the receiver is exposed, set `secret`, and send URLs only to
   the system meant to call them.

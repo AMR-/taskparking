@@ -1,12 +1,8 @@
-# Notifications: telling people about parks
+# Notifications
 
-Whenever TaskParking tries to wake a parked agent, it also tells the
-people who should know, whatever the waker and whether or not the wake
-worked. It also tells them when a park needs a human (`input_required`,
-`blocked_auth`). The park always stays resumable by hand, so a person who
-gets the message can continue the work themselves.
-
-Messages are **pointers, never results**:
+TaskParking notifies configured contacts when a park reaches a selected
+status. Notifications are separate from wake commands and include the park
+ID and instructions for resuming, not the handoff note or result:
 
 ```
 TaskParking: Contract review from Legal (P-7f3a2c9e) is done
@@ -87,8 +83,8 @@ on = ["done", "failed", "expired", "input_required", "wake_failed", "blocked_aut
 webhook_secret = "${TASKPARKING_NOTIFY_SECRET}"   # signs webhook contacts and webhook routes
 ```
 
-The old `[wakers.notify]` section (desktop/Slack/SMTP) no longer exists;
-the daemon refuses to start with it and says so.
+If migrating a config with `[wakers.notify]`, move its delivery settings to
+`[notify]`, the contacts file, and any routes below.
 
 ## 4. Methods and routes
 
@@ -101,9 +97,8 @@ TaskParking delivers four methods itself:
 | `slack` | a Slack incoming-webhook URL | a short message in that channel |
 | `webhook` | any URL | a signed POST (see below) |
 
-**It does not send email, Teams messages or SMS itself.** For any other
-method, add a route. A route is either an MCP tool you already have, or a
-webhook (Power Automate, Zapier, n8n, your own service):
+To deliver through email, Teams, SMS, or another service, add a route:
+either an MCP tool or a webhook.
 
 ```toml
 # Email through an MCP server's send tool (the server must be in your agent configs or [upstreams])
@@ -134,8 +129,8 @@ when a park finishes.
 ```
 
 With a secret configured, it carries `X-TaskParking-Signature: sha256=<hex
-HMAC-SHA256 of the raw body>`. HTTP deliveries retry connection errors,
-429 and 5xx (`[wakers].retries`, `retry_backoff_s`).
+HMAC-SHA256 of the raw body>`. File-configured webhooks retry transient
+failures according to `[wakers].retries` and `retry_backoff_s`.
 
 ## 5. Choosing contacts per park
 
@@ -160,8 +155,8 @@ On a hosted instance, the built-in `me` is **the signed-in user**:
 - a desktop toast on their laptop if they run `taskparking relay`;
 - a log line.
 
-So for hosted users, configure an `email` (or `teams`) route; otherwise
-`me` is only a log line plus, for relay users, a toast.
+Without an `email` route, `me` is a log line plus a toast for relay users.
+For other methods, add a contact or group that uses the desired route.
 
 A hosted instance serving several companies reads per-company settings
 from `~/.taskparking/tenants/<tenant id>/`:
@@ -171,8 +166,8 @@ from `~/.taskparking/tenants/<tenant id>/`:
   `[targets.*]`, merged over the main config (the company's entries win).
 
 Anything in the main config is shared by every company, so keep
-company-specific URLs and secrets in the tenant folders. Files are re-read
-when they change. See [HOSTED.md §5](HOSTED.md#5-companies-tenants).
+company-specific URLs and secrets in the tenant folders. For per-user routes
+and precedence rules, see [stored destinations](HOSTED.md#stored-wake-targets-and-notification-routes).
 
 ## 7. Checking it works
 

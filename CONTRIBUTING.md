@@ -1,8 +1,7 @@
 # Contributing
 
-TaskParking is about waiting for hours or days, but its tests run in
-seconds. This page covers running them, the smoke tests with real agents,
-and writing new tests.
+Use this guide to verify an installation, test an agent integration, or
+contribute changes. The automated suite does not require agent credentials.
 
 ## Testing paths
 
@@ -16,82 +15,29 @@ and writing new tests.
   To check when an agent chooses to park and how it resumes, use the
   [agent scenarios](examples/agent_guide/README.md#running-a-scenario).
 - **Testing hosted?** Use the [hosted MCP check](examples/hosted/check_hosted.py)
-  for sign-in, webhook completion, and user isolation with two test tokens.
+  for sign-in and webhook completion (pass two test tokens to check user
+  isolation). For provisioning and wake destinations, use the
+  [loopback Admin API checks](docs/HOSTED.md#try-it-on-loopback).
 
 ## Running the tests
 
 ```bash
-uv sync                             # both packages, FastMCP and the test tools
-uv run pytest -q                    # everything
-uv run pytest -q -k webhook         # by keyword
-uv run pytest -q packages/taskparking-server
-uv run pytest -q -x --lf            # stop at first failure; rerun last failures
+uv sync --frozen
+uv run pytest -q
+uv run ruff check .
 ```
 
-The Postgres store tests run only when `TASKPARKING_TEST_PG_DSN` points at
-a database you can write to (for example
-`postgresql://postgres:pw@localhost:5432/postgres`); otherwise they're
-skipped. `uv sync` installs `pytest-asyncio`; without it, a fallback in
-the root `conftest.py` still runs the async tests.
+Use `uv run pytest -q -k webhook` to filter by name, or
+`uv run pytest -q -x --lf` to rerun failures and stop at the first one.
 
-## Making time fast
-
-Nothing in the tests waits for real hours:
-
-- **Fake clock.** The daemon reads time only through `Clock`. Tests use
-  `FakeClock` and call `clock.advance(seconds)`; timers and expiry fire
-  immediately. (`TASKPARKING_CLOCK=fake:<epoch>` only helps in-process: a
-  running daemon's fake clock can't be advanced from outside. For manual
-  runs, use short real timers.)
-- **Durations are arguments.** `run_experiment(seconds=…)`,
-  `ask_expert(delay_s=…)`, `weather_at(…, now="2026-12-01")` (the oracle
-  takes a pretend "today").
-- **Fast polling.** Waits accept `poll_interval_s`; the example task
-  servers report a 1 s poll interval.
-- **Fake waker.** Records calls in memory instead of running anything;
-  the `fake_waker` fixture exposes them.
-- **Short daemon ticks.** `[daemon].tick_seconds = 1.0` in the smoke
-  config.
-
-So a "wait until Friday's forecast" scenario is a timer park,
-`clock.advance(3 * 86400)`, one tick, and an assertion.
-
-## Running the example servers
-
-Each example is a normal MCP server you can run alone:
+To include PostgreSQL cases, set `TASKPARKING_TEST_PG_DSN` to a **disposable
+test database** (the tests clear its TaskParking tables), then run:
 
 ```bash
-uv run python examples/slow_experiment/server.py              # stdio
-uv run python examples/slow_experiment/server.py --http 8701  # Streamable HTTP at 127.0.0.1:8701/mcp
-uv run python examples/hello_long_running_task_agent/server.py --http 8702
-uv run python examples/oracle/server.py --http 8703
+uv run --with 'psycopg[binary]' pytest -q
 ```
 
-Poke them with a FastMCP client:
-
-```python
-import asyncio
-from fastmcp import Client
-
-async def main():
-    async with Client("http://127.0.0.1:8702/mcp") as c:
-        print([t.name for t in await c.list_tools()])
-        t = (await c.call_tool("start_ask_expert", {"question": "how do deploys work", "delay_s": 3})).data
-        print(t)
-        await asyncio.sleep(4)
-        print((await c.call_tool("check_ticket", {"ticket_id": t["ticket_id"]})).data)
-
-asyncio.run(main())
-```
-
-Or point any MCP inspector at the HTTP URL. Useful variants:
-
-- `AUTH_REQUIRED=1` on `hello_long_running_task_agent`: with `TASKPARKING_WATCHER=1`
-  it fails fast (drives `blocked_auth`); without it, it errors asking for
-  `HELLO_LRTA_TOKEN`.
-- `HELLO_LRTA_DB=/tmp/x.sqlite` to use a scratch ticket store.
-- `run_experiment(fail=true)` and `run_experiment_with_question` on
-  `slow_experiment`.
+Without a DSN, PostgreSQL cases are skipped and the same store tests run on SQLite.
 
 ## Smoke tests with real agents
 
@@ -180,10 +126,9 @@ still has to resume the agent automatically. Claude does not need its own
    url = "http://127.0.0.1:8701/mcp"
    ```
 
-3. If the daemon is already running, stop it with `uv run taskparking stop`
-   from the checkout. Then start it in a separate terminal with the Tasks
-   extension preloaded. This works around a startup issue where the first
-   upstream connection can be opened before the extension is registered.
+3. If that daemon is already running, stop it with `uv run taskparking stop`
+   from the checkout. Start the foreground daemon in a separate terminal,
+   with the Tasks extension loaded before the first upstream connection:
 
    ```bash
    uv run python -c 'import fastmcp_tasks; from taskparking.cli import main; raise SystemExit(main())' daemon --foreground
@@ -207,52 +152,9 @@ still has to resume the agent automatically. Claude does not need its own
 
 ## Writing new tests
 
-Fixtures in `packages/taskparking/tests/conftest.py`:
+Use the [shared pytest fixtures](packages/taskparking/tests/conftest.py)
+for an isolated daemon, a fake clock, and a recorded waker. Advance the
+clock and call `daemon.tick()` instead of sleeping in tests.
 
-| fixture | gives you |
-|---|---|
-| `clock` | a `FakeClock` |
-| `fake_waker` | records wakes in `fake_waker.calls` |
-| `registry` | waker registry with `fake` and a silent `notify` (in production the `fake` waker exists only with `TASKPARKING_ENABLE_FAKE_WAKER=1`) |
-| `cfg` | `Config` with an isolated `TASKPARKING_HOME`, discovery off, default waker `fake`, idle reaping immediate |
-| `make_daemon(in_memory={...})` | a `Daemon` with no IPC or loop; pass FastMCP server objects to serve them in-memory as upstreams |
-| `handoff`, `origin` | a valid note and an origin dict |
-
-Pattern:
-
-```python
-async def test_my_case(make_daemon, clock, fake_waker, handoff, origin):
-    d = make_daemon(in_memory={"srv": build_my_fastmcp_server()})
-    out = await d.park(handoff, {"kind": "ticket", "server": "srv", "tool": "check_ticket",
-                                 "args": {"ticket_id": "T-1"}, "poll_interval_s": 1}, origin=origin)
-    clock.advance(2)
-    assert await d.tick() == 1
-    assert fake_waker.calls[0]["parked_id"] == out["parked_id"]
-```
-
-Call `d.tick()` yourself instead of running the daemon loop. For IPC-level
-tests, start `Daemon.run()` as a task (see `test_ipc_kill_client.py`).
-
-## Continuous integration
-
-The test suite is suitable for every push:
-
-```yaml
-# .github/workflows/test.yml
-name: test
-on: [push, pull_request]
-jobs:
-  pytest:
-    strategy:
-      matrix: { os: [ubuntu-latest, macos-latest], python: ["3.11", "3.13"] }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with: { python-version: "${{ matrix.python }}" }
-      - run: uv sync
-      - run: uv run pytest -q
-```
-
-Run the smoke tests nightly or by hand. It needs agent credentials as secrets and
-costs tokens.
+Run the automated suite and Ruff before opening a pull request. Run
+credentialed smoke tests separately when changing agent integration or wake behavior.

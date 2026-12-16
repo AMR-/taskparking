@@ -1,11 +1,9 @@
 # Using TaskParking
 
-This guide is for people (and agents) using TaskParking day to day, and for
-developers making their MCP servers TaskParking-compatible. Install first
-with [DEPLOYMENT.md](DEPLOYMENT.md), and add it to your agent with
-[INTEGRATING.md](INTEGRATING.md). Who gets told about parks:
-[NOTIFICATIONS.md](NOTIFICATIONS.md). Cloud agents and teams:
-[HOSTED.md](HOSTED.md).
+Reference for parks, handoff notes, MCP tools, and CLI commands. Start with
+the [installation guide](DEPLOYMENT.md) or [connect your agent](INTEGRATING.md).
+See [notifications](NOTIFICATIONS.md) for delivery settings and
+[hosting](HOSTED.md) for shared installations.
 
 - [1. Concepts](#1-concepts)
 - [2. Tools the model sees](#2-tools-the-model-sees)
@@ -16,26 +14,23 @@ with [DEPLOYMENT.md](DEPLOYMENT.md), and add it to your agent with
 - [7. Resuming: the ways back in](#7-resuming-the-ways-back-in)
 - [8. CLI reference](#8-cli-reference)
 - [9. For MCP server authors: taskparking-server](#9-for-mcp-server-authors-taskparking-server)
-- [10. Architecture and module map](#architecture)
-- [11. Current limits](#11-current-limits)
-
----
+- [10. Operational notes](#10-operational-notes)
 
 ## 1. Concepts
 
 **Park.** A record saying "this work is waiting on X; when X happens, wake
-someone up with this note." It has an id like `P-7f3a2c9e`, lives in the
-daemon's SQLite store, and outlives the session that created it.
+someone up with this note." It has an ID like `P-7f3a2c9e` and persists in
+the daemon's store after the session that created it exits.
 
 **Handoff note.** Free text the agent writes when it parks, following a
-template. It's what makes a park resumable by anyone: the same session
-tomorrow, a different agent, or a person reading `taskparking resume`.
+template. It lets an authorized caller resume from the same session, a
+different agent, or the CLI (`taskparking resume`).
 
 **Wait.** What the park is waiting on: a ticket on another MCP server, an
-MCP task, a time, or an incoming webhook.
+MCP task, a time, an incoming webhook, or an upstream event.
 
 **Waker.** What happens when the wait finishes: a notification, a command
-that resumes the agent's own session, or an outbound webhook.
+that resumes the agent's session, or a request to a configured wake target.
 
 **Origin.** Which agent and session created the park, and in which
 directory. The front detects this automatically. The `command` waker uses
@@ -78,7 +73,8 @@ Creates a park and returns:
   starting with `-`); anything else is rejected, because it ends up as an
   argument to the resume command.
 - `session_id` / `origin_agent` override auto-detection (check it with
-  `parking_status`).
+  `parking_status`). These overrides are only accepted by the local MCP
+  front; the hosted MCP connector doesn't take either argument.
 
 For `webhook` waits the reply also has `webhook_token` and, when the
 receiver is enabled, `webhook_url`.
@@ -130,22 +126,25 @@ parking.
 
 ### `list_parked(status?, server?, limit=50)`
 
-Recent parks, newest first, optionally filtered by status or upstream.
-On a hosted instance, only the signed-in user's own parks ("what's
-waiting for me?").
+Recent parks, newest first. The local MCP front accepts `status` and
+`server` filters and defaults to 50. The hosted connector returns only
+the signed-in user's parks, accepts `status` but not `server`, and
+defaults to 20.
 
 ### `cancel_parked(parked_id)`
 
 Cancels an active park (`waiting`, `blocked_auth`, `input_required`). For
-MCP task parks it also cancels the upstream task where possible. Doesn't
-cancel tickets on the upstream; call the server's own `cancel_ticket` for
-that.
+MCP task parks it also cancels the upstream task where possible. A wake
+already in progress isn't stopped. Cancelling a ticket park doesn't cancel
+the upstream ticket; use the upstream's own `cancel_ticket` if available.
 
 ### `parking_status()`
 
-Daemon health, how this session was detected (`origin`), and every
-upstream the daemon can reach by name (redacted). Use it to find the
-`server` name for a ticket wait.
+The local front reports daemon health, the detected `origin`, and
+discovered `upstreams` with credentials redacted. Use `upstreams` to find
+the server name for a ticket wait. The hosted connector instead reports
+the signed-in identity, available wakers, contacts and notification routes,
+and which upstreams the operator allows (`ticket_upstreams`).
 
 ### Prompt: `resume`
 
@@ -180,16 +179,18 @@ id), that's permanent: the park ends `failed`. Auth or spawn errors go to
 ### Task: an MCP Tasks handle
 
 You don't build this by hand. `call` creates it when a Tasks-capable tool
-doesn't finish inline. Shape, for reference:
-`{"kind": "task", "server": "...", "task_id": "..."}`.
+doesn't finish inline. The daemon respects the upstream's minimum poll
+interval (`pollIntervalMs`) and caps the wait at the task's lifetime (`ttlMs`).
 
 ### Timer
 
-```json
+Use one of these forms. Replace absolute times with the time you want to wake.
+
+```jsonc
 {"kind": "timer", "in_seconds": 3600}
-{"kind": "timer", "at": "2026-12-05T06:00:00"}          // naive = local time
-{"kind": "timer", "at": "2026-12-05T06:00:00Z"}
-{"kind": "timer", "wake_at": 1796356800}                // epoch seconds
+{"kind": "timer", "at": "2030-01-01T00:00:00"}   // local time
+{"kind": "timer", "at": "2030-01-01T00:00:00Z"}  // UTC
+{"kind": "timer", "wake_at": 1893456000}         // Unix seconds
 ```
 
 When it fires, the result is `{"kind": "timer", "wake_at": …, "fired_at": …}`.
@@ -219,7 +220,7 @@ which tells the sender to stop retrying.
 
 ```json
 {"kind": "event", "server": "ci", "name": "build.finished", "arguments": {"repo": "acme/api"}}
-{"kind": "event", "server": "ci", "name": "build.finished", "arguments": {...}, "delivery": "poll"}
+{"kind": "event", "server": "ci", "name": "build.finished", "arguments": {"repo": "acme/api"}, "delivery": "poll"}
 ```
 
 For upstream servers that offer the MCP Events extension. The park
@@ -310,8 +311,8 @@ GitHub environment name?"
 ## What to do per outcome
 - success: add `environment: <name>` to the deploy job and list the
   approver in the PR description; open the PR against main.
-- failure / no answer: open the PR as draft with a TODO for the environment
-  name and mention @platform-team in the description.
+- failure / no answer: open a draft PR, list the environment name and any
+  setup still needed, and mention @platform-team in the description.
 
 ## How to verify
 `act -j deploy-staging --dryrun` passes; the PR shows the environment gate.
@@ -343,9 +344,8 @@ claude mcp add --scope user oracle          -- uv --directory $REPO run python $
 claude mcp add --scope user --transport http delay-server http://127.0.0.1:8080/mcp
 ```
 
-For Codex use `codex mcp add NAME -- COMMAND…` (or `--url` for HTTP); for
-OpenCode, `opencode mcp add NAME -- COMMAND…` / `--url`. See
-[DEPLOYMENT.md §4](DEPLOYMENT.md#4-register-with-your-agents).
+See [MCP configuration](DEPLOYMENT.md#4-register-with-your-agents) for
+Codex, OpenCode, and other clients.
 
 ### A. Ask a slow coworker, get notified (ticket + notify)
 
@@ -432,8 +432,7 @@ From a terminal: `uv run taskparking answer P-… '{"seed_ok": {"proceed": true}
 `{"status": "not_available_yet", "available_from": "<date-2>", "hint": "park with wait_on={'kind':'timer','at':'…T06:00:00'} …"}`.
 The model parks on that timer with a note saying "ask oracle again for
 Lisbon on <date>". On that morning the waker fires and the resumed agent
-asks again. (To test without waiting days, see
-[CONTRIBUTING.md](../CONTRIBUTING.md#making-time-fast).)
+asks again. For a quick manual test, use a short timer instead.
 
 ### F. Waiting on a CI job (webhook)
 
@@ -515,6 +514,7 @@ taskparking notify-test [ID...]     send a sample notification (default: [notify
 taskparking contacts check|example  validate / print the contacts file
 taskparking check-server TARGET --start TOOL [--args JSON] [--continuation]
 taskparking token create|list|revoke    hosted: API tokens
+taskparking admin-token create         hosted: generate Admin API credentials
 taskparking relay [--once]          laptop side of a hosted instance
 taskparking install-service --relay     run the relay as a service
 taskparking list --tenant T --user U    hosted admin view
@@ -657,73 +657,24 @@ Every `start_<name>` tool that `Parkable` registers accepts an optional
 It's for callers without TaskParking, which have nowhere else to keep
 their place. See [SERVER_CONVENTION.md](SERVER_CONVENTION.md#continuation-v11-optional).
 
-<a id="architecture"></a>
-## 10. Architecture and module map
+<a id="11-current-limits"></a>
+<a id="11-operational-notes"></a>
+## 10. Operational notes
 
-`packages/taskparking/src/taskparking/`:
-
-| module | role |
-|---|---|
-| `front.py` | FastMCP server the agent launches; tools, instructions, `resume` prompt; origin detection |
-| `daemon.py` | `Daemon` API (park, call, wait, resume, answer, …), IPC dispatch, lifecycle, auto-start |
-| `watcher.py` | one tick: expiry, polling tickets/tasks/timers, compare-and-swap completion, wakers |
-| `store.py` / `models.py` | SQLite or Postgres store, park dataclass, statuses; notification log; relay jobs |
-| `upstream.py` | lazy shared connections to upstreams; `TASKPARKING_WATCHER=1`; auth classification |
-| `tasks_adapter.py` | the only module that touches fastmcp-tasks: poll (with `pollIntervalMs` / `ttlMs`), cancel, answer (`tasks/update`), reattach by task id after a restart. Uses FastMCP's public `call_tool_task`; for tasks/get-by-id and tasks/update it sends fastmcp_tasks' own request models, as its client does |
-| `discovery.py` | parses Claude Code / Codex / OpenCode / `.mcp.json` configs |
-| `webhook_receiver.py` | inbound `POST /webhook/<token>` listener (stdlib); the delivery logic (plain JSON, ticket bodies, signed MCP Events deliveries and control envelopes) is shared with `hosted.py` |
-| `stdwebhooks.py` | Standard Webhooks signing and checking (the MCP Events profile), stdlib only |
-| `events_adapter.py` | the only module that touches fastmcp-events' client: `events/list`, `events/poll`, `events/subscribe`, `events/unsubscribe` for event parks |
-| `relay_events.py` | the hosted `taskparking.relay_job` event type that laptop relays listen to |
-| `wakers/` | `notify`, `command`, `webhook`, `targets` (power_automate, chatgpt, webhook), `relay` (hosted → laptop), `fake` (tests only); `sessions.py` detects agent and session; `httppost.py` retrying POST |
-| `notifier.py`, `contacts.py`, `tenants.py` | notifications after wakes; contacts.yaml; per-company settings |
-| `identity.py`, `hosted.py`, `hosted_auth.py` | hosted profile: identities and API tokens; HTTP app (MCP, rpc, relay, webhook); FastMCP sign-in |
-| `remote.py`, `relay_client.py` | laptop side: front forwarding to a hosted instance; `taskparking relay` |
-| `handoff.py`, `instructions.py` | note template and validation; text shown to the model |
-| `ipc.py` | newline-delimited JSON over a Unix socket (TCP on Windows) |
-| `service.py`, `cli.py`, `clock.py`, `config.py` | service units, CLI, injectable clock, config |
-
-## 11. Current limits
-
-- **No proxy re-export.** Tasks-only servers are reached through `call`,
-  not under their own tool names.
-- **No pass-through detection.** If the host already speaks MCP Tasks, use
-  the upstream tool directly; TaskParking doesn't detect this and step
-  aside for you.
-- **No live-session wake.** The command waker starts a headless
-  continuation; it doesn't push into a window you still have open (Claude
-  Code Channels / OpenCode MCP Events are planned).
-- **`call` parks survive a daemon restart** the way the Tasks extension
-  intends: the daemon keeps polling the stored task id with `tasks/get`, and
-  `answer` / `cancel_parked` still work. The upstream must still have the
-  task (servers may drop it after its `ttlMs`).
-- **Task timing hints are honoured:** polls are never more frequent than the
-  server's `pollIntervalMs`, and a `call` park expires when the task's
-  `ttlMs` runs out (the server may discard the task then), with a reason in
-  the result.
-- **Polling is serial.** One tick checks due parks one after another, so
-  many parks on an unreachable upstream (each waiting out its 30 s timeout)
-  delay everything else in that tick. Fine at personal scale. Hosted parks
-  normally complete by webhook push, which doesn't poll.
-- **`call` can't tell "still running" from "connection broke"** during its
-  inline wait; either way it parks, and a broken one then fails on the next
-  poll rather than immediately.
-- **Project configs from different directories share one namespace.** If
-  two projects define different servers with the same name, the daemon uses
-  the one from the directory it read most recently. Use distinct names.
-- **`blocked_auth` doesn't retry by itself.** Cancel and re-park after
-  fixing credentials.
-- **Hosted relays only handle wakes and toasts.** A slow service that only
-  a laptop can reach can't be polled by a hosted instance; use the local
-  TaskParking or a webhook for those ([HOSTED.md §7](HOSTED.md#7-laptops-remote-front-and-relay)).
-- **Event parks poll or use webhooks, never push.** Push would hold one
-  request open per park. Polling follows the server's `nextPollMs` (never
-  faster than the park's own interval).
-- **Event types without replay** (the server returns a null cursor) can be
-  missed between polls; the Events spec accepts this for such types. Use
-  webhook delivery for them.
-- **Callbacks from `Parkable` aren't retried across a server restart.** A
-  callback still being retried when the process stops is dropped; the
-  caller's park falls back to expiry unless something else completes it.
-  The check tool stays the source of truth.
-- **No SQLite → Postgres migration tool** yet.
+- **Tasks and restarts.** Reach Tasks-enabled upstreams through `call`, or
+  invoke the upstream directly if your client handles the wait. `call` can
+  park after a wait error as well as a timeout, so check the park's status
+  if the connection dropped. The daemon can reattach to stored task IDs;
+  the upstream must still have the task.
+- **Upstream polling.** Due parks are checked sequentially. An unreachable
+  upstream can delay other parks in that tick; prefer webhooks where
+  available. Use distinct server names across projects, since the latest
+  discovered entry wins. For `blocked_auth`, fix credentials, cancel, and re-park.
+- **Wakes and relays.** The command waker resumes headlessly, without
+  posting to the interactive window. A [laptop relay](HOSTED.md#7-laptops-remote-front-and-relay)
+  delivers wakes and toasts. If only the laptop can reach the upstream, use
+  a local daemon or arrange for the upstream to send a webhook.
+- **Events and callbacks.** Use webhooks for event types that don't support
+  replay, since polling can miss deliveries. A `Parkable` callback pending
+  during a server restart isn't retried after restart. The ticket check tool
+  remains the source of truth.

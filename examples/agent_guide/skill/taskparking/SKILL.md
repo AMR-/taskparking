@@ -45,7 +45,7 @@ costs the whole result.
 |---|---|
 | the server gave you a ticket | `{"kind": "ticket", "server": "<its name>", "tool": "check_ticket", "args": {"ticket_id": "..."}}` |
 | the server only speaks MCP Tasks (no ticket tools) | use `call(server, tool, args, handoff)` instead of `park`; it parks for you |
-| you need to come back at a time | `{"kind": "timer", "at": "2026-12-05T06:00:00Z"}` or `{"in_seconds": 3600}` |
+| you need to come back at a time | `{"kind": "timer", "at": "<future ISO 8601 timestamp>"}` or `{"kind": "timer", "in_seconds": 3600}` |
 | something external will call back | `{"kind": "webhook"}`; pass the returned `webhook_url` to that thing |
 
 Use `parking_status` to see the exact upstream `server` names TaskParking

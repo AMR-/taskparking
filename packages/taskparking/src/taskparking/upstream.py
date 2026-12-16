@@ -129,8 +129,6 @@ def build_transport(spec: UpstreamSpec, env: dict[str, str] | None = None) -> An
 class _Conn:
     client: Any
     last_used: float
-    opened_at: float
-    refs: int = 0
 
 
 @dataclass
@@ -180,8 +178,7 @@ class UpstreamManager:
                 if isinstance(e, FileNotFoundError) or looks_like_auth_error(e):
                     raise UpstreamAuthError(message) from e
                 raise UpstreamError(message) from e
-            now = time.time()
-            self._conns[name] = _Conn(client=client, last_used=now, opened_at=now)
+            self._conns[name] = _Conn(client=client, last_used=time.time())
             return client
 
     async def close(self, name: str) -> None:

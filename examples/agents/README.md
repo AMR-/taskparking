@@ -1,8 +1,8 @@
-# Test agents that use TaskParking
+# Test-agent kits
 
-TaskParking is the parking lot. You still need an **agent** that knows to
-park there. With Claude Code, Codex and OpenCode, that agent isn't code you
-write. It's the agent CLI plus three files in a project folder:
+`setup.py` creates an isolated project for testing TaskParking with Claude
+Code, Codex, or OpenCode. Each kit contains instructions, MCP configuration,
+and project-level permissions:
 
 | | Claude Code | Codex | OpenCode |
 |---|---|---|---|
@@ -27,9 +27,8 @@ at a hosted delay-server),
 `--opencode-major 1|2` (otherwise detected from `opencode --version`),
 `--force` (overwrite files you've edited).
 
-It never edits your global configs (`~/.claude.json`, `~/.codex/config.toml`,
-`~/.config/opencode/`). Everything lives in the kit folder, and each folder
-is a git repo (one scenario checks that the agent didn't delete it).
+It doesn't edit global config. Each kit is a separate Git repository so
+you can inspect or revert changes made during a run.
 
 ## What each kit contains
 
@@ -63,24 +62,28 @@ so it can reach `delay-server` after the agent has quit.
   The v2 action names may differ between versions (see `setup.py`); if a resume stops
   at a permission prompt, adjust it there.
 
-These are deliberately loose for a throwaway test folder. Don't copy them
-into a real project without tightening them.
+These permissions are for disposable test projects. For a regular project,
+grant only the tools and paths the resumed agent needs.
 
 ## Using a kit
 
-In short:
+The kit doesn't configure the daemon's waker. With the default `notify`,
+you resume by hand. To test unattended resume, configure the
+[`command` waker](../../docs/DEPLOYMENT.md#82-command-resume-the-agents-own-session)
+before running a scenario.
 
 1. Start the delay server: `uv run python examples/delay_server/server.py`.
 2. Open the agent in its kit folder and check `parking_status`.
 3. Paste a scenario prompt from [`agent_guide/scenarios/`](../agent_guide/scenarios/).
-4. Quit; wait for the wake; resume (or let the command waker do it).
-5. Grade: `uv run python examples/agent_guide/check.py --scenario <name> --work-dir <kit>`.
+4. For a scenario that parks, exit after receiving the park ID. If using
+   `notify`, reopen the agent after the wake and ask it to resume that ID.
+5. From the TaskParking checkout, run
+   `uv run python examples/agent_guide/check.py --scenario <name> --work-dir <kit>`.
+   Check the agent transcript separately for the expected calls and messages.
 
 To check discovery from inside the kit, run
 `uv --project /abs/path/to/taskparking run taskparking discover`. Expect
 `delay-server` and `hello-long-running-task-agent`; TaskParking excludes itself.
-If you already generated a kit that launches TaskParking with `--directory`,
-change that flag to `--project` in the kit's MCP config and reopen the agent.
 
 ## Your own agent
 

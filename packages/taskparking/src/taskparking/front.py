@@ -132,7 +132,7 @@ def build_server(cfg: Config | None = None):
 
     @mcp.tool
     async def cancel_parked(parked_id: str) -> dict[str, Any]:
-        """Cancel a parked item (and its upstream task where possible)."""
+        """Cancel an active wait and its upstream task where possible. Does not stop an in-progress wake."""
         return await rpc("cancel", parked_id=parked_id)
 
     @mcp.tool

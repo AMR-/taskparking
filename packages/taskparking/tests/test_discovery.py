@@ -70,6 +70,9 @@ def test_opencode_v2_servers_block_and_env_syntax(tmp_path, monkeypatch):
         "exp": {"type": "local", "command": ["python", "s.py"], "cwd": ".", "environment": {"K": "{env:MY_K}"}},
         "remote": {"type": "remote", "url": "https://r/mcp", "headers": {"X-Key": "{env:MY_K}"}},
         "off": {"type": "local", "command": ["x"], "disabled": True},
+        "missing-url": {"type": "remote"},
+        "blank-url": {"type": "remote", "url": "   "},
+        "bad-headers": {"type": "remote", "url": "https://r/mcp", "headers": "not a mapping"},
     }}}))
     found = discover_opencode_project(str(tmp_path))
     assert set(found) == {"exp", "remote"}

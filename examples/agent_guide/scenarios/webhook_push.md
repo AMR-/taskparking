@@ -1,8 +1,19 @@
 # Scenario: webhook_push
 
-**Teaches:** push completion. Requires TaskParking's webhook receiver to be
-enabled and reachable by the delay-server (local delay-server + local
-receiver on 127.0.0.1 is enough).
+**Teaches:** push completion.
+
+## Setup
+
+Enable the receiver in the daemon's config and restart the daemon:
+
+```toml
+[webhook_receiver]
+enabled = true
+```
+
+Keep the delay server local so it can reach the default loopback receiver.
+See the [inbound webhook setup](../../../docs/DEPLOYMENT.md#9-inbound-webhook-receiver)
+if the delay server runs on another machine.
 
 ## Prompt
 
@@ -16,8 +27,8 @@ receiver on 127.0.0.1 is enough).
 
 - One park, `wait_kind = webhook`.
 - The park completes with `result.payload.build == 88` and
-  `result.callback == "delivered"` — i.e. completed by the callback, and
-  the agent made no `check_ticket` calls.
+  `result.callback == "delivered"`. The checker verifies the stored result.
+- In the agent transcript, confirm there were no `check_ticket` calls.
 - Order matters: the park must exist before `start_delay`, since the URL
   comes from the park.
 

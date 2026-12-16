@@ -48,9 +48,10 @@ def _hosts(cfg: HostedTargetsConfig, kind: str) -> tuple[str, ...]:
 async def prepare_target(cfg: HostedTargetsConfig, tenant: str, user_id: str | None,
                          name: str, body: dict[str, Any], now: float,
                          previous: dict[str, Any] | None = None) -> dict[str, Any]:
-    if not NAME.fullmatch(name) or name in {"notify", "relay", "command", "webhook"} and body.get("kind") == "target":
-        raise ValueError("invalid or reserved destination name")
     kind, typ, spec = (body.get(key) for key in ("kind", "type", "spec"))
+    reserved_target = kind == "target" and name in {"notify", "relay", "command", "webhook"}
+    if not NAME.fullmatch(name) or reserved_target:
+        raise ValueError("invalid or reserved destination name")
     if kind not in ("target", "notify_route") or not isinstance(typ, str) or typ not in TYPES:
         raise ValueError("unknown destination kind or type")
     if kind == "notify_route" and (typ != "webhook" or not METHOD_RE.fullmatch(name) or name in BUILTIN_METHODS):
