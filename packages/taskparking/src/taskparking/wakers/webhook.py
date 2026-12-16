@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +22,9 @@ def sign(secret: str, body: bytes) -> str:
 
 
 def verify(secret: str, body: bytes, signature: str | None) -> bool:
-    if not signature:
+    if not isinstance(signature, str) or not re.fullmatch(
+        r"sha256=[0-9a-f]{64}", signature
+    ):
         return False
     return hmac.compare_digest(sign(secret, body), signature)
 
@@ -29,8 +32,15 @@ def verify(secret: str, body: bytes, signature: str | None) -> bool:
 class WebhookWaker(Waker):
     name = "webhook"
 
-    def __init__(self, cfg: dict[str, Any], retries: int = 3, backoff_s: float = 2.0, label: str = "[wakers.webhook]",
-                 *, stored: StoredDestination | None = None):
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        retries: int = 3,
+        backoff_s: float = 2.0,
+        label: str = "[wakers.webhook]",
+        *,
+        stored: StoredDestination | None = None,
+    ):
         self.cfg = cfg or {}
         self.retries = retries
         self.backoff_s = backoff_s
@@ -51,10 +61,21 @@ class WebhookWaker(Waker):
         }
         body = json.dumps(payload, default=str).encode()
         headers = {}
-        secret = cfg.get("secret") if self.stored else require_secret(self.cfg.get("secret"), self.label)
+        secret = (
+            cfg.get("secret")
+            if self.stored
+            else require_secret(self.cfg.get("secret"), self.label)
+        )
         if secret:
             headers["X-TaskParking-Signature"] = sign(secret, body)
         # Retries connection errors and 408/429/5xx; any other non-2xx raises (park -> wake_failed).
         post = self.stored.post if self.stored else post_json
-        res = await post(url, None, headers, body=body, retries=self.retries, backoff_s=self.backoff_s)
+        res = await post(
+            url,
+            None,
+            headers,
+            body=body,
+            retries=self.retries,
+            backoff_s=self.backoff_s,
+        )
         return {"waker": "webhook", "status": res.status, "attempts": res.attempts}

@@ -1,6 +1,7 @@
 """Regressions across daemon, configuration, and platform integrations."""
 
 import asyncio
+import os
 import subprocess
 
 import pytest
@@ -112,15 +113,11 @@ async def test_retry_wake_uses_recorded_outcome(make_daemon, registry, handoff, 
     assert d.store.get(out["parked_id"]).status == models.DONE    # used to become `failed`
 
 
-# nothing secret-looking in what the model sees
-def test_redaction_strips_query_and_token_args():
-    spec = UpstreamSpec(name="x", url="https://mcp.example.com/mcp?api_key=SEKRIT#frag")
-    assert spec.redacted()["url"] == "https://mcp.example.com/mcp"
-    spec = UpstreamSpec(name="y", command="srv", args=["--token", "SEKRIT", "--api-key=SEKRIT2", "--port", "8000",
-                                                         "ghp_" + "a" * 36])
-    args = spec.redacted()["args"]
-    assert "SEKRIT" not in " ".join(args) and "SEKRIT2" not in " ".join(args)
-    assert "8000" in args and "ghp_" not in " ".join(args)
+def test_redaction_allowlists_routing_metadata():
+    spec = UpstreamSpec(name="x", url="https://user:pass@mcp.example.test/private?api_key=synthetic#frag")
+    assert spec.redacted() == {"name": "x", "kind": "http", "source": "config"}
+    spec = UpstreamSpec(name="y", command="srv", args=["positional-value", "--port", "8000"], source="codex")
+    assert spec.redacted() == {"name": "y", "kind": "stdio", "source": "codex"}
 
 
 # expiry applies to every active status, not just polled ones
@@ -249,6 +246,7 @@ def test_install_service_without_systemd_explains(monkeypatch, cfg):
         service.install(cfg)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX user service installer")
 @pytest.mark.parametrize(("platform", "command"), [("linux", "systemctl"), ("darwin", "launchctl")])
 def test_install_service_reports_activation_failure(monkeypatch, cfg, tmp_path, platform, command):
     from taskparking import service
@@ -271,4 +269,4 @@ def test_install_service_reports_activation_failure(monkeypatch, cfg, tmp_path, 
     if platform == "linux":
         assert commands == [["systemctl", "--user", "daemon-reload"]]
     else:
-        assert [args[1] for args in commands] == ["unload", "load"]
+        assert [args[1] for args in commands] == ["print", "bootout"]

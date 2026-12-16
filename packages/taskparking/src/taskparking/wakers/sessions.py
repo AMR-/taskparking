@@ -18,10 +18,12 @@ import json
 import os
 import re
 import sqlite3
-from contextlib import closing
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 CLAUDE = "claude"
 CODEX = "codex"
@@ -34,7 +36,8 @@ def _parent_cmdline() -> str:
         ppid = os.getppid()
         if sys.platform.startswith("linux"):
             return Path(f"/proc/{ppid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
-        out = subprocess.run(["ps", "-o", "command=", "-p", str(ppid)], capture_output=True, text=True, timeout=2)
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(ppid)], capture_output=True, text=True,
+                             timeout=2, check=False)
         return out.stdout.strip()
     except Exception:  # noqa: BLE001
         return ""
@@ -64,23 +67,49 @@ def _encode_claude_cwd(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
 
-def _newest(paths: list[Path]) -> Path | None:
-    paths = [p for p in paths if p.is_file()]
-    return max(paths, key=lambda p: p.stat().st_mtime) if paths else None
+def _newest_first(directory: Path, pattern: str) -> list[Path]:
+    candidates = []
+    for path in directory.glob(pattern):
+        try:
+            if path.is_file():
+                candidates.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    return [path for _, path in sorted(candidates, reverse=True)]
+
+
+def _records(path: Path) -> Iterator[dict[str, Any]]:
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    rec = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(rec, dict):
+                    yield rec
+    except OSError:
+        return
 
 
 def claude_session(cwd: str | None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
     env = os.environ if env is None else env
     if env.get("CLAUDE_CODE_SESSION_ID"):
         return env["CLAUDE_CODE_SESSION_ID"]
-    if not cwd:
+    if not cwd or not Path(cwd).is_absolute():
         return None
     home = home or Path.home()
     d = home / ".claude" / "projects" / _encode_claude_cwd(cwd)
-    if not d.is_dir():
-        return None
-    p = _newest(list(d.glob("*.jsonl")))
-    return p.stem if p else None
+    for path in _newest_first(d, "*.jsonl"):
+        # The encoded directory name is not unique (e.g. /a/b and /a-b).
+        recorded = None
+        for rec in _records(path):
+            entry_cwd = rec.get("cwd")
+            if isinstance(entry_cwd, str) and entry_cwd:
+                recorded = entry_cwd
+        if recorded == cwd:
+            return path.stem
+    return None
 
 
 def _codex_home(home: Path | None) -> Path:
@@ -90,6 +119,8 @@ def _codex_home(home: Path | None) -> Path:
 
 
 def codex_session(cwd: str | None, home: Path | None = None) -> str | None:
+    if not cwd or not Path(cwd).is_absolute():
+        return None
     chome = _codex_home(home)
     db = chome / "state_5.sqlite"
     if db.exists():
@@ -98,34 +129,25 @@ def codex_session(cwd: str | None, home: Path | None = None) -> str | None:
         if sid:
             return sid
     idx = chome / "session_index.jsonl"
-    if idx.exists():
-        best: tuple[str, str] | None = None
-        try:
-            for line in idx.read_text().splitlines():
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                sid = rec.get("id") or rec.get("thread_id") or rec.get("session_id")
-                if not sid:
-                    continue
-                if cwd and rec.get("cwd") and rec["cwd"] != cwd:
-                    continue
-                ts = str(rec.get("updated_at") or rec.get("ts") or rec.get("created_at") or "")
-                if best is None or ts >= best[0]:
-                    best = (ts, str(sid))
-        except OSError:
-            return None
-        return best[1] if best else None
-    return None
+    best: tuple[str, str] | None = None
+    for rec in _records(idx):
+        sid = rec.get("id") or rec.get("thread_id") or rec.get("session_id")
+        if not isinstance(sid, str) or not sid or rec.get("cwd") != cwd:
+            continue
+        ts = str(rec.get("updated_at") or rec.get("ts") or rec.get("created_at") or "")
+        if best is None or ts >= best[0]:
+            best = (ts, sid)
+    return best[1] if best else None
 
 
 def opencode_session(cwd: str | None, home: Path | None = None) -> str | None:
+    if not cwd or not Path(cwd).is_absolute():
+        return None
     home = home or Path.home()
     base = Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share")) / "opencode"
     if not base.is_dir():
         return None
-    for db in sorted(base.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for db in _newest_first(base, "*.db"):
         sid = _newest_row(db, "session", ("id",), ("directory", "cwd", "path"),
                           ("time_updated", "updated_at", "time_created"), cwd)
         if sid:
@@ -134,27 +156,23 @@ def opencode_session(cwd: str | None, home: Path | None = None) -> str | None:
 
 
 def _newest_row(db: Path, table: str, id_cols: tuple[str, ...], cwd_cols: tuple[str, ...],
-                time_cols: tuple[str, ...], cwd: str | None) -> str | None:
-    """Newest id in `table` (optionally for `cwd`), picking whichever column names exist.
+                time_cols: tuple[str, ...], cwd: str) -> str | None:
+    """Newest id in `table` for `cwd`, picking whichever scoped column names exist.
     Column names come from fixed tuples above and PRAGMA, never from input."""
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             idcol = next((c for c in id_cols if c in cols), None)
-            if not idcol:
-                return None
             cwdcol = next((c for c in cwd_cols if c in cols), None)
+            if not idcol or not cwdcol:
+                return None
             tcol = next((c for c in time_cols if c in cols), None)
-            q = f"SELECT {idcol} AS id FROM {table}"
-            params: list[str] = []
-            if cwd and cwdcol:
-                q += f" WHERE {cwdcol} = ?"
-                params.append(cwd)
+            q = (f"SELECT {idcol} FROM {table} WHERE {cwdcol} = ? COLLATE BINARY "
+                 f"AND typeof({idcol}) = 'text' AND {idcol} != ''")
             if tcol:
                 q += f" ORDER BY {tcol} DESC"
-            row = conn.execute(q + " LIMIT 1", params).fetchone()
-            return str(row["id"]) if row else None
+            row = conn.execute(q + " LIMIT 1", (cwd,)).fetchone()
+            return row[0] if row else None
     except sqlite3.Error:
         return None
 

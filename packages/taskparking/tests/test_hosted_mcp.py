@@ -1,9 +1,7 @@
 """The hosted MCP endpoint (FastMCP streamable HTTP + API-token sign-in), end to end.
 
-Needs FastMCP installed (skipped otherwise). This is the test that proves the
-FastMCP glue in hosted.py / hosted_auth.py against the version you installed:
-sign-in, reading the caller's identity inside tools, per-user isolation, and
-our own routes living next to /mcp in one app.
+Exercise the installed FastMCP stack: sign-in, caller identity, per-user
+isolation, and our own routes living next to /mcp in one app.
 """
 
 from __future__ import annotations
@@ -11,14 +9,13 @@ from __future__ import annotations
 import runpy
 from pathlib import Path
 
+import httpx2
 import pytest
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
-fastmcp = pytest.importorskip("fastmcp")
-
-from fastmcp import Client  # noqa: E402
-
-from taskparking.hosted import HostedServer  # noqa: E402
-from taskparking.identity import StoredTokens  # noqa: E402
+from taskparking.hosted import HostedServer, build_app
+from taskparking.identity import StoredTokens
 
 
 @pytest.fixture
@@ -60,16 +57,18 @@ async def test_hosted_mcp_tools_are_signed_in_and_scoped(hosted, handoff):
     assert d.store.get(pid).user_id == "alice"
 
     async with Client(url, auth=bob) as c:
-        res = await c.call_tool("resume", {"parked_id": pid}, raise_on_error=False)
-        assert res.is_error  # not bob's park: looks exactly like a missing one
+        for park_id in (pid, "P-00000000"):
+            with pytest.raises(ToolError) as error:
+                await c.call_tool("resume", {"parked_id": park_id})
+            assert f"no park {park_id!r}" in str(error.value)
 
 
 async def test_hosted_mcp_rejects_missing_or_bad_tokens(hosted):
     _d, url, _alice, _bob = hosted
-    for auth in (None, "tp_not-a-real-token"):
-        with pytest.raises(Exception):  # 401 during the MCP handshake
-            async with Client(url, auth=auth) as c:
-                await c.list_tools()
+    async with httpx2.AsyncClient() as client:
+        for headers in ({}, {"Authorization": "Bearer tp_not-a-real-token"}):
+            res = await client.post(url, headers=headers, json={})
+            assert res.status_code == 401
 
 
 async def test_hosted_check_supports_signed_completion_without_printing_the_capability(hosted, capsys):
@@ -91,7 +90,6 @@ async def test_hosted_check_supports_signed_completion_without_printing_the_capa
 async def test_relay_job_events_are_signed_in_and_scoped(hosted):
     """MCP Events on the hosted connector: a relay polls taskparking.relay_job with its token and
     sees only its own user's jobs. Needs fastmcp-events too."""
-    pytest.importorskip("fastmcp_events")
     from fastmcp_events import EventsClientExtension, list_events, poll_events_mcp
 
     d, url, alice, bob = hosted
@@ -101,9 +99,48 @@ async def test_relay_job_events_are_signed_in_and_scoped(hosted):
         assert first.events == [] and first.cursor is not None
         d.clock.advance(1)
         job = d.store.enqueue_relay_job("acme", "alice", "laptop-1", None, "notify", {}, d.clock.now())
-        d.store.enqueue_relay_job("acme", "bob", None, None, "notify", {}, d.clock.now())
+        bob_job = d.store.enqueue_relay_job("acme", "bob", "laptop-1", None, "notify", {}, d.clock.now())
         second = await poll_events_mcp(c, "taskparking.relay_job", {"machine": "laptop-1"}, cursor=first.cursor)
         assert [e.event_id for e in second.events] == [job]
     async with Client(url, auth=bob, extensions=[EventsClientExtension()]) as c:
-        mine = await poll_events_mcp(c, "taskparking.relay_job", {"machine": "laptop-9"}, cursor=first.cursor)
-        assert [e.data["job_id"] for e in mine.events] != [job]
+        mine = await poll_events_mcp(c, "taskparking.relay_job", {"machine": "laptop-1"}, cursor=first.cursor)
+        assert [e.data["job_id"] for e in mine.events] == [bob_job]
+
+
+@pytest.mark.parametrize(("mode", "host", "public_url", "error"), [
+    (" n o n e ", "127.0.0.1", None, r"\[hosted\].auth must be"),
+    ("tokens+tokens", "127.0.0.1", None, r"\[hosted\].auth must be"),
+    (" \tNoNe\n", "0.0.0.0", None, "loopback host and no public_url"),
+    (" \tNoNe\n", "127.0.0.1", "https://tp.example.com", "loopback host and no public_url"),
+    ("none", "127.0.0.1", "http://127.0.0.1:8000", "loopback host and no public_url"),
+    ("tokens", "127.0.0.1", "https://tp.example.com/mcp", "must be an HTTPS origin"),
+])
+async def test_bad_hosted_settings_fail_before_mount_and_listen(make_daemon, cfg, mode, host, public_url, error):
+    cfg.hosted.auth, cfg.hosted.host, cfg.hosted.public_url = mode, host, public_url
+    d = make_daemon()
+    with pytest.raises(RuntimeError, match=error):
+        build_app(d, cfg)
+    with pytest.raises(RuntimeError, match=error):
+        await HostedServer(d, cfg, with_mcp=False).start()
+
+
+async def test_no_auth_mcp_allows_only_direct_loopback(make_daemon, cfg):
+    cfg.hosted.auth = " \tNoNe\n"
+    cfg.hosted.port = 0
+    srv = HostedServer(make_daemon(), cfg)
+    await srv.start()
+    try:
+        url = srv.base_url + "/mcp"
+        async with Client(url) as mcp:
+            who = _data(await mcp.call_tool("parking_status", {}))["you"]
+            assert (who["user"], who["source"]) == ("anonymous", "anonymous")
+        async with httpx2.AsyncClient() as client:
+            for headers in ({"Host": "tp.example.com"}, {"Origin": "https://tp.example.com"},
+                            {"X-Forwarded-Host": "tp.example.com"}, {"Forwarded": "host=tp.example.com"}):
+                reply = await client.post(url, headers=headers, json={})
+                assert reply.status_code == 403
+                assert reply.json() == {"error": 'auth = "none" requires a direct loopback request'}
+            reply = await client.post(srv.base_url + "/api/rpc", json={"method": "whoami"})
+            assert reply.status_code == 401  # auth=none only applies to MCP, never RPC or relay.
+    finally:
+        await srv.stop()

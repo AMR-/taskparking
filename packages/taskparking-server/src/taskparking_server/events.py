@@ -15,10 +15,15 @@ ticket finished before you subscribed.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
 from taskparking_server.callbacks import TICKET_FINISHED
+
+if TYPE_CHECKING:
+    from taskparking_server.tickets import Ticket
 
 MAX_EVENTS = 10
 
@@ -30,16 +35,23 @@ class FinishedTicket:
     finished_at: float           # epoch seconds
 
 
+class _StoredFinish(Protocol):
+    finished_seq: int | None
+    updated_at: float
+
+    def check_response(self) -> dict[str, Any]: ...
+
+
 class FinishedTickets(Protocol):
     def finished_head(self) -> str:
         """The current position (the cursor for "from now")."""
 
-    def finished_after(self, ticket_id: str, cursor: str, limit: int) -> list[Any]:
+    def finished_after(self, ticket_id: str, cursor: str, limit: int) -> Sequence[FinishedTicket | _StoredFinish]:
         """The ticket's finish, if it happened after `cursor`. Items are FinishedTicket, or
         objects with finished_seq, updated_at and check_response() (TicketStore's Ticket)."""
 
 
-def _item(x: Any) -> FinishedTicket:
+def _item(x: FinishedTicket | _StoredFinish) -> FinishedTicket:
     if isinstance(x, FinishedTicket):
         return x
     return FinishedTicket(seq=str(x.finished_seq), check_response=x.check_response(), finished_at=x.updated_at)
@@ -58,12 +70,19 @@ def read_ticket_finished(source: FinishedTickets, ticket_id: str, cursor: str | 
     return events, items[-1].seq
 
 
-def add_ticket_events(events_ext: Any, source: FinishedTickets, name: str = TICKET_FINISHED) -> Any:
+def add_ticket_events(events_ext: Any, source: FinishedTickets, name: str = TICKET_FINISHED, *,
+                      lookup: Callable[[str], Awaitable[Ticket | None]] | None = None,
+                      scoped: bool = False) -> Any:
     """Register the event type on a fastmcp_events.EventsExtension. Returns the payload model."""
+    if scoped and lookup is None:
+        raise ValueError("scoped ticket Events require an owner visibility lookup")
     from datetime import datetime, timezone
 
-    from fastmcp_events import Event, EventBatch, EventPoll  # noqa: WPS433
-    from pydantic import BaseModel, ConfigDict
+    from fastmcp.exceptions import AuthorizationError
+    from fastmcp_events import Event, EventBatch, EventPoll
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import INVALID_PARAMS
+    from pydantic import BaseModel, ConfigDict, model_serializer
 
     class TicketFinished(BaseModel):
         """A ticket finished (done or failed). `data` is what check_ticket returns for it."""
@@ -80,11 +99,43 @@ def add_ticket_events(events_ext: Any, source: FinishedTickets, name: str = TICK
         def for_subscription(self, ticket_id: str) -> "TicketFinished | None":
             return self if self.ticket_id == ticket_id else None
 
+        @model_serializer(mode="wrap")
+        def _serialize(self, handler):
+            return {key: value for key, value in handler(self).items() if key in self.model_fields_set}
+
     events_ext.event(name)(TicketFinished)
 
     @events_ext.reader(TicketFinished)
     async def read(poll: EventPoll) -> EventBatch:
-        found, cursor = read_ticket_finished(source, str(poll.arguments["ticket_id"]), poll.cursor, poll.max_events)
+        ticket_id = str(poll.arguments["ticket_id"])
+        if lookup is not None:
+            try:
+                ticket = await lookup(ticket_id)
+            except AuthorizationError:
+                # Events NotFound: terminates push/webhook subscriptions as well as polling.
+                raise MCPError(-32023, "Unknown ticket") from None
+            if ticket is None:
+                if scoped:
+                    raise MCPError(-32023, "Unknown ticket")
+                return EventBatch(cursor=poll.cursor or await asyncio.to_thread(source.finished_head))
+            if scoped:
+                # There is at most one occurrence. Avoid exposing a store-wide
+                # finish counter to authenticated principals.
+                finished = ticket.finished_seq is not None
+                if poll.cursor is None:
+                    return EventBatch(cursor="1" if finished else "0")
+                if poll.cursor not in {"0", "1"}:
+                    raise MCPError(INVALID_PARAMS, "Invalid ticket event cursor")
+                if not finished or poll.cursor == "1":
+                    return EventBatch(cursor=poll.cursor)
+                return EventBatch(events=[Event(
+                    data=ticket.check_response(), event_id=ticket.id,
+                    timestamp=datetime.fromtimestamp(ticket.updated_at, tz=timezone.utc),
+                )], cursor="1")
+        try:
+            found, cursor = await asyncio.to_thread(read_ticket_finished, source, ticket_id, poll.cursor, poll.max_events)
+        except ValueError:
+            raise MCPError(INVALID_PARAMS, "Invalid ticket event cursor") from None
         return EventBatch(
             events=[Event(data=e["data"], event_id=e["event_id"],
                           timestamp=datetime.fromtimestamp(e["timestamp"], tz=timezone.utc)) for e in found],

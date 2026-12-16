@@ -33,10 +33,16 @@ def test_v01_store_migrates_in_place(tmp_path):
                 "('P-00000001', 1.0, 'h', 'timer', 'done', '{\"a\": 1}')")
     con.commit()
     con.close()
-    s = Store(path)
-    p = s.get("P-00000001")
-    assert (p.tenant, p.user_id, p.label, p.notify, p.outcome, p.result) == ("local", "local", None, None, None, {"a": 1})
-    Store(path).close()  # idempotent on a migrated store
+    for _ in range(2):  # assert the same data after migration and after reopening
+        s = Store(path)
+        try:
+            p = s.get("P-00000001")
+            assert (p.id, p.created_at, p.handoff, p.wait_kind, p.status) == ("P-00000001", 1.0, "h", "timer", "done")
+            assert (p.tenant, p.user_id, p.label, p.notify, p.outcome, p.result) == (
+                "local", "local", None, None, None, {"a": 1},
+            )
+        finally:
+            s.close()
 
 
 

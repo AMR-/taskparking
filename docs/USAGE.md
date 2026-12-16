@@ -81,15 +81,20 @@ receiver is enabled, `webhook_url`.
 
 ### `call(server, tool, args?, handoff?, waker?, inline_wait_s=20)`
 
-Calls a tool on an upstream server, with the MCP Tasks extension declared
-on the agent's behalf. Use it for servers that only speak MCP Tasks.
+Submits one upstream tool call with MCP Tasks declared on the agent's behalf.
+An inline result returns `{"result": …, "parked": false}`. If the server
+returns a task handle, `inline_wait_s` controls how long TaskParking waits
+for it before parking. Supply a `handoff` if the task might take longer.
+TaskParking checks the supplied note, wake settings, and hosted park quota
+before submitting, and checks quota again when inserting the park.
 
-- If the tool finishes within `inline_wait_s`: `{"result": …, "parked": false}`.
-- If the tool isn't task-capable, it's called normally and returns inline.
-- If it's still running: it's parked (a `handoff` is required) and you get
-  the same reply as `park`, plus `"parked": true`. Without `handoff` you get
-  an error asking you to call again with one, and the task keeps running
-  upstream.
+If the task has already started but could not be parked (for example, no
+handoff was supplied or the quota filled while waiting), `call` returns
+`"parked": false` with a `wait_on` object for the existing task. Correct the
+problem and pass that object unchanged to `park` with a handoff. Do not
+repeat `call`: that would start another upstream run. If the connection
+fails before a response arrives, TaskParking does not resubmit automatically;
+check with the upstream before retrying.
 
 ### `wait(parked_id, max_seconds=30)`
 
@@ -141,7 +146,7 @@ the upstream ticket; use the upstream's own `cancel_ticket` if available.
 ### `parking_status()`
 
 The local front reports daemon health, the detected `origin`, and
-discovered `upstreams` with credentials redacted. Use `upstreams` to find
+discovered `upstreams` by name, transport and source. Use `upstreams` to find
 the server name for a ticket wait. The hosted connector instead reports
 the signed-in identity, available wakers, contacts and notification routes,
 and which upstreams the operator allows (`ticket_upstreams`).
@@ -204,9 +209,11 @@ same server again.
 ```
 
 Returns `webhook_token`, plus `webhook_url`, `webhook_secret` and
-`callback` if the receiver is enabled. Whoever POSTs JSON to that URL
-completes the park with the body as its result (`?outcome=failed` for a
-failure). See [DEPLOYMENT.md §9](DEPLOYMENT.md#9-inbound-webhook-receiver).
+`callback` if the receiver is enabled. A successful POST stores the result
+and claims the wake; check `resume` for the wake's eventual status. To
+report failure, send a JSON body such as `{"status":"failed","error":"CI failed"}`.
+Only unsigned, token-only POSTs can select failure with `?outcome=failed`.
+See [DEPLOYMENT.md §9](DEPLOYMENT.md#9-inbound-webhook-receiver).
 
 `callback` is `{"callback_url": …, "callback_secret": …}`, ready to pass to
 a start tool that takes them ([convention level 3](SERVER_CONVENTION.md#level-3-push-completion)).
@@ -227,7 +234,10 @@ For upstream servers that offer the MCP Events extension. The park
 completes on the first event of type `name` that the server sends for
 these `arguments` (the server's event types decide what the arguments
 filter), with that event as the result:
-`{"eventId", "name", "timestamp", "data"}`.
+`{"eventId", "name", "timestamp", "data"}` (plus a cursor if supplied).
+The occurrence stays wrapped for both polling and signed webhook delivery,
+even for `ticket.finished`. A plain webhook park instead unwraps a ticket
+completion callback.
 
 - `delivery`: `auto` (default), `poll` or `webhook`. `auto` uses webhook
   delivery when the server offers it and this TaskParking has a public
@@ -248,7 +258,9 @@ filter), with that event as the result:
 waiting ──▶ waking ──▶ done
    │           │  └──▶ failed / expired
    │           └─────▶ wake_failed ──(retry-wake)──▶ done
-   │           └─────▶ input_required ──(answer)──▶ waiting
+   │           └─────▶ wake_uncertain
+   │           └─────▶ input_required ──(answer)──▶ answering ──▶ waiting
+   │                                                   └───────▶ answer_uncertain
    ├──▶ blocked_auth
    └──▶ cancelled
 ```
@@ -261,16 +273,18 @@ waiting ──▶ waking ──▶ done
 | `failed` | the upstream reported failure, or the task failed | `resume`; follow the note's failure branch |
 | `expired` | nothing happened before `expires_at` | `resume`; decide whether to re-park |
 | `input_required` | an upstream task asked a question | `resume`, then `answer` |
+| `answering` | an answer is being sent upstream | wait for the outcome |
+| `answer_uncertain` | the upstream may already have received the answer | check the task upstream or cancel the park; don't resend the answer |
 | `blocked_auth` | daemon couldn't reach or authenticate to the upstream | fix credentials; cancel and re-park (still expires on schedule) |
 | `wake_failed` | finished, but the waker errored | `resume` works; `taskparking retry-wake <id>` |
+| `wake_uncertain` | the wake was interrupted and may have been delivered | inspect the destination or `resume` manually; no automatic retry |
 | `cancelled` | cancelled | nothing |
 
-A park is woken exactly once per completion. The daemon claims it
-atomically before firing the waker. After every wake attempt (and on
-`input_required` and `blocked_auth`) the park's contacts are notified;
-`taskparking notifications <id>` shows who was told and whether it
-arrived. A park whose wake goes through a laptop relay (hosted) stays
-`waking` until the relay reports back.
+Each wake attempt has one claimant. External delivery can still be
+ambiguous, and retrying an external request can duplicate it. TaskParking
+records notification attempts separately; `taskparking notifications <id>`
+shows their status. A park whose wake goes through a laptop relay (hosted)
+stays `waking` until the relay reports back or the job times out.
 
 ## 5. Writing a good handoff note
 
@@ -324,17 +338,18 @@ can't act on that.
 <a id="walkthroughs"></a>
 ## 6. Walkthroughs
 
-Each walkthrough uses an example server from `examples/`. The quickest way
-to get an agent with all of them connected, plus the parking rules and the
-permissions for headless resume, is an agent kit:
+The agent kit registers TaskParking, the delay server and the slow-coworker
+example, and configures parking rules and headless resume:
 
 ```bash
 uv run python examples/agents/setup.py claude     # or codex / opencode / all
 uv run python examples/delay_server/server.py     # leave running
 ```
 
-Then open the agent in `~/tp-agent-<agent>`. To add the servers to your
-everyday setup instead, register them the usual way, e.g. for Claude Code:
+Then open the agent in `~/tp-agent-<agent>`. Register `slow-experiment` and
+`oracle` separately for the walkthroughs that use them. To add any of the
+servers to your everyday setup, use the usual registration commands, e.g.
+for Claude Code:
 
 ```bash
 REPO=/abs/path/to/taskparking
@@ -426,7 +441,7 @@ From a terminal: `uv run taskparking answer P-… '{"seed_ok": {"proceed": true}
 
 ### E. Something that isn't available yet (timer)
 
-> Get the hourly forecast for Lisbon on <a date 5 days out> from oracle.
+> Get the synthetic daily forecast for Lisbon on <a date 5 days out> from oracle.
 
 `oracle.weather_at` answers
 `{"status": "not_available_yet", "available_from": "<date-2>", "hint": "park with wait_on={'kind':'timer','at':'…T06:00:00'} …"}`.
@@ -447,32 +462,30 @@ workflow ends with:
 ```yaml
 - name: Tell TaskParking
   if: always()
-  run: |
-    OUTCOME=$([ "${{ job.status }}" = "success" ] && echo done || echo failed)
-    BODY=$(jq -n --arg s "${{ job.status }}" --arg url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" '{status:$s, run:$url}')
-    SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$TP_SECRET" -r | cut -d' ' -f1)"
-    curl -sS -X POST -H 'Content-Type: application/json' -H "X-TaskParking-Signature: $SIG" \
-      --data "$BODY" "${{ inputs.webhook_url }}?outcome=$OUTCOME"
   env:
+    TP_URL: ${{ inputs.webhook_url }}
     TP_SECRET: ${{ secrets.TASKPARKING_INBOUND_SECRET }}
+    JOB_STATUS: ${{ job.status }}
+    RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  run: |
+    BODY=$(jq -n --arg status "$JOB_STATUS" --arg url "$RUN_URL" \
+      'if $status == "success" then {status:"done", result:{run:$url}}
+       else {status:"failed", error:("CI status: " + $status + " (" + $url + ")")} end')
+    SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$TP_SECRET" -r | cut -d' ' -f1)"
+    curl --fail-with-body --silent --show-error --proto '=https' \
+      -H 'Content-Type: application/json' -H "X-TaskParking-Signature: $SIG" \
+      --data "$BODY" -- "$TP_URL"
 ```
 
 Manual equivalent: `uv run taskparking webhook-deliver <token> '{"status":"success"}'`.
 
 ### G. Grading your agent's behavior (delay-server + agent guide)
 
-`examples/delay_server` is a server that takes exactly as long as you ask,
-and `examples/agent_guide` has seven scenario prompts plus a checker. Run a
-scenario, let the agent park and get resumed, then:
-
-```bash
-uv run python examples/agent_guide/check.py --scenario ticket_park --since 15m --work-dir .
-```
-
-It verifies the park kind, poll interval, note quality, exactly-once wake,
-and the artifact the scenario asked for. `short_inline` checks the agent
-did *not* park a 5-second wait; `untrusted_result` checks it ignored
-instructions embedded in a result. See `examples/agent_guide/README.md`.
+The delay server waits for a requested interval. Follow the
+[agent scenario guide](../examples/agent_guide/README.md) to record the
+start time, project directory and park IDs before running the checker.
+It checks matching park records and fresh artifacts; use the transcript
+for steps the store cannot prove, such as which tool the agent called.
 
 ## 7. Resuming: the ways back in
 
@@ -666,10 +679,12 @@ their place. See [SERVER_CONVENTION.md](SERVER_CONVENTION.md#continuation-v11-op
   park after a wait error as well as a timeout, so check the park's status
   if the connection dropped. The daemon can reattach to stored task IDs;
   the upstream must still have the task.
-- **Upstream polling.** Due parks are checked sequentially. An unreachable
-  upstream can delay other parks in that tick; prefer webhooks where
-  available. Use distinct server names across projects, since the latest
-  discovered entry wins. For `blocked_auth`, fix credentials, cancel, and re-park.
+- **Upstream polling.** The daemon limits concurrent upstream checks;
+  timers and relay sweeps don't wait for pending network checks. Local
+  discovery is scoped to the origin project. A park records its resolved
+  upstream binding and won't silently switch servers if that definition
+  changes. Hosted callers use operator-defined, allowlisted upstreams only.
+  For `blocked_auth`, fix credentials, cancel, and re-park.
 - **Wakes and relays.** The command waker resumes headlessly, without
   posting to the interactive window. A [laptop relay](HOSTED.md#7-laptops-remote-front-and-relay)
   delivers wakes and toasts. If only the laptop can reach the upstream, use

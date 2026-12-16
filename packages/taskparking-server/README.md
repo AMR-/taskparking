@@ -1,7 +1,7 @@
 # taskparking-server
 
 Expose slow work as an MCP Task and as durable tickets with the same async
-function. The library implements the [TaskParking ticket convention](../../docs/SERVER_CONVENTION.md)
+function. The library implements the [TaskParking ticket convention](https://github.com/AMR-/taskparking/blob/master/docs/SERVER_CONVENTION.md)
 and runs independently of the TaskParking daemon.
 
 `Parkable` provides:
@@ -48,6 +48,6 @@ your agent's instance is still working on. If the owner dies, the next
 `check_ticket` from another instance claims the ticket and calls your
 `recover` hook (or re-runs it with `rerun_on_restart=True`).
 
-See the [server library guide](../../docs/USAGE.md#9-for-mcp-server-authors-taskparking-server)
-or use [`taskparking check-server`](../../docs/SERVER_CONVENTION.md#checking-a-server)
+See the [server library guide](https://github.com/AMR-/taskparking/blob/master/docs/USAGE.md#9-for-mcp-server-authors-taskparking-server)
+or use [`taskparking check-server`](https://github.com/AMR-/taskparking/blob/master/docs/SERVER_CONVENTION.md#checking-a-server)
 to verify an implementation.

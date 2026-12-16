@@ -1,8 +1,8 @@
 """Wakers: pluggable actions that run when a park completes.
 
-The daemon marks a park `waking` (compare-and-swap) BEFORE calling a waker, so
-nothing wakes twice. If the waker raises, the park goes to `wake_failed` with
-the result kept; `resume` still works and the waker can be retried.
+Each wake attempt is claimed before dispatch. A reported failure keeps the
+result available for resume or retry; an interrupted dispatch may already
+have reached the destination and is recorded as uncertain.
 
 Built-in wakers: notify, command, webhook (and relay, registered by the daemon).
 Named targets ([targets.<name>], or a tenant's wakers.toml) are resolved per park.
@@ -11,15 +11,18 @@ Named targets ([targets.<name>], or a tenant's wakers.toml) are resolved per par
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from taskparking.config import Config
+from taskparking.config import Config, expand_env
 from taskparking.wakers.base import Waker, WakeContext, build_prompt
 from taskparking.wakers.command import CommandWaker
 from taskparking.wakers.fake import FakeWaker
 from taskparking.wakers.notify import NotifyWaker
 from taskparking.wakers.targets import TargetWaker
 from taskparking.wakers.webhook import WebhookWaker
+
+if TYPE_CHECKING:
+    from taskparking.store import Store
 
 __all__ = ["Waker", "WakeContext", "build_prompt", "Registry", "make_registry"]
 
@@ -35,6 +38,12 @@ class Registry:
 
     def has(self, name: str) -> bool:
         return name in self._wakers
+
+    def builtin_binding(self, name: str, store: Store) -> str | None:
+        waker = self._wakers.get(name)
+        if isinstance(waker, WebhookWaker):
+            return "builtin-webhook:" + store.destination_fingerprint(waker.cfg, expand_env(waker.cfg))
+        return "builtin" if waker is not None else None
 
     def get(self, name: str) -> Waker:
         if name not in self._wakers:

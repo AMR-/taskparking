@@ -4,13 +4,17 @@ version = "0.2.0"
 description = "Park MCP agent work that is waiting on a long-running result; wake it when the result arrives."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "fastmcp>=4,<5",
-    "fastmcp-tasks>=4,<5",
-    # MCP Events (event parks, the relay's event stream). Experimental upstream ("may change in any
-    # release"); webhook delivery arrived in 4.2.7, so pinned to the 4.2 line.
+    # FastMCP distributions share an exact-version fastmcp-slim dependency.
+    # Stay on 4.2; the experimental Events webhooks require at least 4.2.7.
+    "fastmcp>=4.2.7,<4.3",
+    "fastmcp-tasks>=4.2.7,<4.3",
     "fastmcp-events>=4.2.7,<4.3",
+    "mcp>=2.3,<3",
+    "mcp-types>=2.3,<3",
+    "pydantic>=2.12,<3",
     # contacts.yaml
     "pyyaml>=6",
     # hosted profile (both also come with FastMCP; listed because TaskParking imports them directly)
@@ -19,6 +23,11 @@ dependencies = [
     "cryptography>=43",
     "taskparking-server>=0.2,<0.3",
 ]
+
+[project.urls]
+Repository = "https://github.com/AMR-/taskparking"
+Documentation = "https://github.com/AMR-/taskparking/tree/master/docs"
+Issues = "https://github.com/AMR-/taskparking/issues"
 
 [tool.uv.sources]
 taskparking-server = { workspace = true }
@@ -31,7 +40,7 @@ postgres = ["psycopg[binary]>=3.2"]
 taskparking = "taskparking.cli:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

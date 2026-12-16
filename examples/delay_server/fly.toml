@@ -1,4 +1,4 @@
-# Fly.io: `fly launch --copy-config --no-deploy` from the repo root, then `fly volumes create delay_data --size 1`, then `fly deploy`.
+# Template only: supply an authenticated entry point before deploying (see README).
 app = "taskparking-delay"          # change to a name you own
 primary_region = "iad"
 
@@ -6,6 +6,7 @@ primary_region = "iad"
   dockerfile = "examples/delay_server/Dockerfile"
 
 [env]
+  HOST = "0.0.0.0"
   MAX_DELAY_S = "86400"
   MAX_PENDING = "1000"
   DELAY_DB = "/data/delay-tickets.sqlite"

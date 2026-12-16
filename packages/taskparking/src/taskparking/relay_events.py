@@ -8,12 +8,14 @@ repeated event costs nothing; the relay also claims on startup and on a timer.
 
 Served by FastMCP's Events extension (fastmcp-events), poll and push, from a
 reader over the store: nothing is kept per subscriber. The cursor is the queue
-time of the last job seen.
+time and ID of the last job seen.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -42,16 +44,24 @@ def read_relay_jobs(daemon: "Daemon", ident: Identity, machine: str, cursor: str
     daemon.store.touch_relay(ident.tenant, ident.user, machine, now, token_id=ident.token_id)
     if cursor is None:
         return [], repr(now)
+    timestamp, separator, after_id = cursor.partition(":")
     try:
-        after = float(cursor)
+        after = float(timestamp)
     except ValueError:
         raise ValueError(f"bad cursor {cursor!r}") from None
-    jobs = daemon.store.relay_jobs_since(ident.tenant, ident.user, machine, after, max_events or MAX_EVENTS)
+    if not math.isfinite(after) or (separator and not re.fullmatch(r"J-[0-9a-f]{16}", after_id)):
+        raise ValueError(f"bad cursor {cursor!r}")
+    # A clock-only cursor starts at the beginning of that timestamp. Old
+    # cursors may replay a hint, but they no longer skip tied jobs.
+    jobs = daemon.store.relay_jobs_since(ident.tenant, ident.user, machine, after,
+                                        max(1, min(MAX_EVENTS, max_events or MAX_EVENTS)),
+                                        after_id=after_id if separator else None)
     if not jobs:
         return [], cursor
     events = [{"event_id": j["id"], "timestamp": j["created_at"],
                "data": {"job_id": j["id"], "kind": j["kind"], "parked_id": j.get("parked_id")}} for j in jobs]
-    return events, repr(jobs[-1]["created_at"])
+    last = jobs[-1]
+    return events, f"{last['created_at']!r}:{last['id']}"
 
 
 def add_relay_events(mcp: Any, daemon: "Daemon", poll_interval_ms: int,

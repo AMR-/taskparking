@@ -9,34 +9,41 @@ Delivery per contact method:
   desktop   a desktop toast (locally), or a toast on the user's laptop through
             their relay (hosted)
   slack     POST to a Slack incoming-webhook URL (the contact's address)
-  webhook   signed POST to the contact's address (route it to Power Automate,
+  webhook   optionally signed POST to the contact's address (route it to Power Automate,
             Zapier, n8n, ... for anything else)
   anything else (email, teams, sms, ...): through [notify.routes.<method>]:
             an MCP tool you already have (e.g. a mail server's send tool), or a
             webhook. TaskParking never sends email itself.
 
-Every attempt is recorded (`taskparking notifications P-...`). Notification
-failures never change a park's status and never raise.
+Delivery outcomes are logged when the park still exists and the store is
+available. Relay notifications remain queued until the relay reports or the job
+times out. Notification failures never change a park's status.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import json
 import logging
 import re
 import time
-from typing import Any, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Literal
 
 from taskparking import models
 from taskparking.config import Config, expand_env, require_secret
-from taskparking.contacts import BUILTIN_IDS, Contact
+from taskparking.contacts import (
+    BUILTIN_IDS,
+    BUILTIN_METHODS,
+    Contact,
+    ContactsError,
+    validate_route,
+)
 from taskparking.models import Parked
 from taskparking.store import Store
 from taskparking.tenants import TenantSettings, Tenants
 from taskparking.wakers.httppost import post_json
+from taskparking.wakers.webhook import sign as sign
 
 log = logging.getLogger("taskparking.notify")
 
@@ -44,6 +51,7 @@ log = logging.getLogger("taskparking.notify")
 CallTool = Callable[[str, str, dict[str, Any]], Awaitable[Any]]
 
 RELAY_SEEN_WITHIN_S = 7 * 24 * 3600
+DELIVERY_TIMEOUT_S = 120
 _FIELD = re.compile(r"\{(address|name|title|body|park_id|event|label|link)\}")
 
 PHRASES = {
@@ -57,8 +65,15 @@ PHRASES = {
 }
 
 
-def sign(secret: str, body: bytes) -> str:
-    return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+@dataclass(frozen=True)
+class Delivery:
+    state: Literal["delivered", "failed", "queued"]
+    detail: str
+    relay_job_id: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.state == "delivered"
 
 
 def render_fields(template: Any, values: dict[str, str]) -> Any:
@@ -80,8 +95,10 @@ def message(p: Parked, event: str, local: bool) -> tuple[str, str]:
     if event == models.INPUT_REQUIRED:
         lines.append(f"The task is asking a question. Tell your agent: resume {p.id}")
     elif event == models.BLOCKED_AUTH:
-        lines.append(f"Fix the credentials for {p.upstream_server or 'the upstream server'}, then tell your agent: "
-                     f"resume {p.id}")
+        lines.append(
+            f"Fix the credentials for {p.upstream_server or 'the upstream server'}, then tell your agent: "
+            f"resume {p.id}"
+        )
     elif event == models.CANCELLED:
         pass
     else:
@@ -94,8 +111,15 @@ def message(p: Parked, event: str, local: bool) -> tuple[str, str]:
 
 
 class Notifier:
-    def __init__(self, cfg: Config, store: Store, tenants: Tenants, call_tool: CallTool | None = None,
-                 now: Callable[[], float] = time.time, desktop: Callable[[str, str], Awaitable[bool]] | None = None):
+    def __init__(
+        self,
+        cfg: Config,
+        store: Store,
+        tenants: Tenants,
+        call_tool: CallTool | None = None,
+        now: Callable[[], float] = time.time,
+        desktop: Callable[[str, str], Awaitable[bool]] | None = None,
+    ):
         self.cfg = cfg
         self.store = store
         self.tenants = tenants
@@ -109,10 +133,21 @@ class Notifier:
 
     # -- public ------------------------------------------------------------------
 
+    def bind_destinations(
+        self, p: Parked, settings: TenantSettings | None
+    ) -> dict[str, str]:
+        if settings is None:
+            return {}
+        ids = p.notify if p.notify is not None else settings.notify_default
+        return {
+            key: self._destination_binding(c, settings)
+            for key, c in self._destinations(p, ids, settings).items()
+        }
+
     async def notify(self, p: Parked, event: str) -> dict[str, Any]:
-        """Never raises. Returns {"event", "deliveries": [...]} or {"skipped": reason}."""
+        """Report outcomes, skips or errors without changing the park."""
         try:
-            return await asyncio.wait_for(self._notify(p, event), timeout=120)
+            return await self._notify(p, event)
         except Exception as e:  # noqa: BLE001 — notifications must never break the watcher
             log.warning("notifications for %s (%s) failed: %s", p.id, event, e)
             return {"event": event, "error": f"{type(e).__name__}: {e}"}
@@ -124,36 +159,138 @@ class Notifier:
         ids = p.notify if p.notify is not None else settings.notify_default
         return await self._send(p, event, list(ids), settings, record=True)
 
-    async def send_test(self, tenant: str, ids: list[str] | None = None) -> dict[str, Any]:
+    async def send_test(
+        self, tenant: str, ids: list[str] | None = None
+    ) -> dict[str, Any]:
         """`taskparking notify-test`: send a sample message to contact ids (default: [notify].default).
-        Uses a throwaway park id; nothing is stored."""
+        Uses a throwaway park id; hosted desktop delivery needs a real user's park."""
         settings = self.tenants.get(tenant)
-        ids = settings.contacts.validate_ids(ids) if ids else list(settings.notify_default)
-        p = Parked(id="P-00000000", created_at=self.now(), handoff="", wait_kind=models.WAIT_TIMER,
-                   status=models.DONE, tenant=tenant, label="TaskParking test notification", notify=ids)
+        ids = settings.contacts.validate_ids(
+            ids if ids is not None else settings.notify_default
+        )
+        if (
+            tenant != models.LOCAL_TENANT
+            and "me" in settings.contacts.expand(ids)
+            and "me" not in settings.contacts.contacts
+        ):
+            raise ContactsError(
+                "hosted notify-test has no signed-in recipient for 'me'; choose an explicit contact"
+            )
+        p = Parked(
+            id="P-00000000",
+            created_at=self.now(),
+            handoff="",
+            wait_kind=models.WAIT_TIMER,
+            status=models.DONE,
+            tenant=tenant,
+            label="TaskParking test notification",
+            notify=ids,
+        )
         return await self._send(p, models.DONE, ids, settings, record=False)
 
-    async def _send(self, p: Parked, event: str, ids: list[str], settings: TenantSettings,
-                    record: bool) -> dict[str, Any]:
+    async def _send(
+        self,
+        p: Parked,
+        event: str,
+        ids: list[str],
+        settings: TenantSettings,
+        record: bool,
+    ) -> dict[str, Any]:
         local = p.tenant == models.LOCAL_TENANT
         title, body = message(p, event, local)
         deliveries = []
-        for cid in settings.contacts.expand(ids):
-            for contact in self._resolve(cid, p, settings):
-                ok, detail = await self._deliver(contact, p, event, title, body, settings)
-                deliveries.append({"contact": cid, "method": contact.method, "ok": ok, "detail": detail})
-                if not record:
-                    continue
+        contacts = self._destinations(p, ids, settings)
+        bindings = p.notify_destinations if record else None
+        for key in dict.fromkeys([*contacts, *(bindings or {})]):
+            cid, method = key.split(":", 1)
+            contact = contacts.get(key)
+            if contact is None or (
+                bindings is not None
+                and bindings.get(key) != self._destination_binding(contact, settings)
+            ):
+                outcome = Delivery(
+                    "failed", "notification destination changed or was removed"
+                )
+            elif not record and not local and method == "desktop":
+                outcome = Delivery(
+                    "failed",
+                    "hosted desktop delivery requires a park owned by the recipient",
+                )
+            else:
                 try:
-                    self.store.log_notification(p.id, self.now(), event, cid, contact.method, ok, detail,
-                                                require_park=True)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("could not record notification for %s: %s", p.id, e)
-        if not any(d["ok"] for d in deliveries):
-            log.warning("park %s (%s): no notification was delivered: %s", p.id, event, deliveries)
+                    async with asyncio.timeout(DELIVERY_TIMEOUT_S):
+                        outcome = await self._deliver(
+                            contact, p, event, title, body, settings
+                        )
+                except TimeoutError:
+                    outcome = Delivery(
+                        "failed",
+                        f"delivery not confirmed within {DELIVERY_TIMEOUT_S:g}s",
+                    )
+            delivery = {
+                "contact": cid,
+                "method": method,
+                "ok": outcome.ok,
+                "state": outcome.state,
+                "detail": outcome.detail,
+            }
+            if outcome.relay_job_id is not None:
+                delivery["relay_job_id"] = outcome.relay_job_id
+            deliveries.append(delivery)
+            if not record or outcome.state == "queued":
+                continue  # queued relay notifications are already logged with the job
+            try:
+                self.store.log_notification(
+                    p.id,
+                    self.now(),
+                    event,
+                    cid,
+                    method,
+                    outcome.ok,
+                    outcome.detail,
+                    require_park=True,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not record notification for %s: %s", p.id, e)
+        if deliveries and all(d["state"] == "failed" for d in deliveries):
+            log.warning(
+                "park %s (%s): no notification was delivered: %s",
+                p.id,
+                event,
+                deliveries,
+            )
         return {"event": event, "deliveries": deliveries}
 
     # -- contacts ------------------------------------------------------------------
+
+    def _destinations(
+        self, p: Parked, ids: list[str], settings: TenantSettings
+    ) -> dict[str, Contact]:
+        return {
+            f"{cid}:{c.method}": c
+            for cid in settings.contacts.expand(ids)
+            for c in self._resolve(cid, p, settings)
+        }
+
+    def _destination_binding(self, c: Contact, settings: TenantSettings) -> str:
+        route = (
+            settings.routes.get(c.method, {}) if c.method not in BUILTIN_METHODS else {}
+        )
+        fallback_secret = (
+            self.cfg.notify.webhook_secret
+            if c.method == "webhook" or ("webhook" in route and not route.get("secret"))
+            else None
+        )
+        return self.store.destination_fingerprint(
+            "notification v1",
+            c.method,
+            c.name,
+            c.address,
+            expand_env(c.address),
+            settings.route_binding(c.method, self.store) if route else None,
+            fallback_secret,
+            expand_env(fallback_secret),
+        )
 
     def _resolve(self, cid: str, p: Parked, settings: TenantSettings) -> list[Contact]:
         c = settings.contacts.contacts.get(cid)
@@ -167,39 +304,62 @@ class Notifier:
             out = [Contact("me", "log")]
             if p.user_email and "email" in settings.routes:
                 out.append(Contact("me", "email", p.user_email))
-            out.append(Contact("me", "desktop"))  # delivered only if the user runs a relay
+            out.append(
+                Contact("me", "desktop")
+            )  # delivered only if the user runs a relay
             return out
         assert cid not in BUILTIN_IDS
-        return [Contact(cid, "log")]  # unknown here (contacts file changed since the park); log it
+        return [
+            Contact(cid, "log")
+        ]  # unknown here (contacts file changed since the park); log it
 
     # -- delivery ------------------------------------------------------------------
 
-    async def _deliver(self, c: Contact, p: Parked, event: str, title: str, body: str,
-                       settings: TenantSettings) -> tuple[bool, str]:
+    async def _deliver(
+        self,
+        c: Contact,
+        p: Parked,
+        event: str,
+        title: str,
+        body: str,
+        settings: TenantSettings,
+    ) -> Delivery:
         try:
             if c.method == "log":
                 log.info("%s | %s", title, body.replace("\n", " | "))
-                return True, "logged"
+                return Delivery("delivered", "logged")
             if c.method == "desktop":
-                return await self._desktop(p, title, body)
+                return await self._desktop(p, title, body, event, c.id)
             if c.method == "slack":
                 url = expand_env(c.address or "")
                 if not url:
-                    return False, "slack address expands to empty"
-                await post_json(url, {"text": f"*{title}*\n{body}"}, retries=self.cfg.wakers.retries,
-                                backoff_s=self.cfg.wakers.retry_backoff_s)
-                return True, "posted"
+                    return Delivery("failed", "slack address expands to empty")
+                await post_json(
+                    url,
+                    {"text": f"*{title}*\n{body}"},
+                    retries=self.cfg.wakers.retries,
+                    backoff_s=self.cfg.wakers.retry_backoff_s,
+                )
+                return Delivery("delivered", "posted")
             payload = self._payload(c, p, event, title, body)
             if c.method == "webhook":
-                return await self._signed_post(expand_env(c.address or ""), payload, None)
+                return await self._signed_post(
+                    expand_env(c.address or ""), payload, None
+                )
             route = settings.routes.get(c.method)
             if route is None:
-                return False, f"no [notify.routes.{c.method}] configured; TaskParking doesn't send {c.method} itself"
+                return Delivery(
+                    "failed",
+                    f"no [notify.routes.{c.method}] configured; "
+                    f"TaskParking doesn't send {c.method} itself",
+                )
             return await self._route(route, c, payload)
         except Exception as e:  # noqa: BLE001
-            return False, f"{type(e).__name__}: {e}"[:500]
+            return Delivery("failed", f"{type(e).__name__}: {e}"[:500])
 
-    def _payload(self, c: Contact, p: Parked, event: str, title: str, body: str) -> dict[str, Any]:
+    def _payload(
+        self, c: Contact, p: Parked, event: str, title: str, body: str
+    ) -> dict[str, Any]:
         return {
             "event": f"taskparking.park.{event}",
             "park_id": p.id,
@@ -214,35 +374,67 @@ class Notifier:
             "sent_at": self.now(),
         }
 
-    async def _desktop(self, p: Parked, title: str, body: str) -> tuple[bool, str]:
+    async def _desktop(
+        self, p: Parked, title: str, body: str, event: str, contact: str
+    ) -> Delivery:
         if p.tenant == models.LOCAL_TENANT and not p.origin_machine:
             ok = await self.desktop(title, body)
-            return ok, "shown" if ok else "no desktop notifier available here"
+            return (
+                Delivery("delivered", "shown")
+                if ok
+                else Delivery("failed", "no desktop notifier available here")
+            )
         # Hosted (or a laptop's park on a hosted instance): toast through the user's relay.
         now = self.now()
         machines = self.store.relays(p.tenant, p.user_id, now - RELAY_SEEN_WITHIN_S)
         if not machines:
-            return False, "no relay connected for this user (run `taskparking relay` on the laptop)"
+            return Delivery(
+                "failed",
+                "no relay connected for this user (run `taskparking relay` on the laptop)",
+            )
         target = p.origin_machine if p.origin_machine in machines else None
-        job = self.store.enqueue_relay_job(p.tenant, p.user_id, target, p.id, "notify",
-                                           {"title": title, "body": body}, now, require_park=True)
-        return True, f"queued for relay ({target or 'any of ' + ', '.join(machines)}) as {job}"
+        job, detail = self.store.enqueue_relay_notification(
+            p,
+            target,
+            {"title": title, "body": body},
+            event,
+            contact,
+            now,
+        )
+        return Delivery(
+            "queued",
+            detail,
+            relay_job_id=job,
+        )
 
-    async def _signed_post(self, url: str, payload: dict[str, Any], secret_ref: str | None) -> tuple[bool, str]:
+    async def _signed_post(
+        self, url: str, payload: dict[str, Any], secret_ref: str | None
+    ) -> Delivery:
         if not url:
-            return False, "webhook address expands to empty"
+            return Delivery("failed", "webhook address expands to empty")
         body = json.dumps(payload, default=str).encode()
         headers: dict[str, str] = {}
-        secret = require_secret(secret_ref or self.cfg.notify.webhook_secret, "[notify] webhook secret")
+        secret = require_secret(
+            secret_ref or self.cfg.notify.webhook_secret, "[notify] webhook secret"
+        )
         if secret:
             headers["X-TaskParking-Signature"] = sign(secret, body)
-        res = await post_json(url, None, headers, body=body, retries=self.cfg.wakers.retries,
-                              backoff_s=self.cfg.wakers.retry_backoff_s)
-        return True, f"HTTP {res.status}"
+        res = await post_json(
+            url,
+            None,
+            headers,
+            body=body,
+            retries=self.cfg.wakers.retries,
+            backoff_s=self.cfg.wakers.retry_backoff_s,
+        )
+        return Delivery("delivered", f"HTTP {res.status}")
 
-    async def _route(self, route: dict[str, Any], c: Contact, payload: dict[str, Any]) -> tuple[bool, str]:
+    async def _route(
+        self, route: dict[str, Any], c: Contact, payload: dict[str, Any]
+    ) -> Delivery:
         from taskparking.stored_targets import StoredDestination
 
+        validate_route(c.method, route)
         stored = route.get("_stored")
         if isinstance(stored, StoredDestination):
             spec = stored.spec()
@@ -251,20 +443,35 @@ class Notifier:
             if secret := spec.get("secret"):
                 headers["X-TaskParking-Signature"] = sign(secret, body)
             res = await stored.post(spec["url"], None, headers, body=body)
-            return True, f"HTTP {res.status}"
+            return Delivery("delivered", f"HTTP {res.status}")
         if "mcp" in route:
-            spec = route["mcp"] or {}
-            server, tool = spec.get("server"), spec.get("tool")
-            if not server or not tool:
-                return False, f"[notify.routes.{c.method}].mcp needs server and tool"
+            spec = route["mcp"]
+            server, tool = spec["server"], spec["tool"]
             if self.call_tool is None:
-                return False, "MCP routes are not available in this process"
-            values = {k: str(payload.get(k, "")) for k in ("address", "name", "title", "body", "park_id", "event",
-                                                         "label", "link")}
-            args = render_fields(spec.get("args") or {"to": "{address}", "subject": "{title}", "body": "{body}"},
-                                 values)
+                return Delivery(
+                    "failed", "MCP routes are not available in this process"
+                )
+            values = {
+                k: str(payload.get(k, ""))
+                for k in (
+                    "address",
+                    "name",
+                    "title",
+                    "body",
+                    "park_id",
+                    "event",
+                    "label",
+                    "link",
+                )
+            }
+            args = render_fields(
+                spec.get(
+                    "args", {"to": "{address}", "subject": "{title}", "body": "{body}"}
+                ),
+                values,
+            )
             await self.call_tool(server, tool, args)
-            return True, f"sent via MCP {server}.{tool}"
-        if "webhook" in route:
-            return await self._signed_post(expand_env(str(route["webhook"])), payload, route.get("secret"))
-        return False, f"[notify.routes.{c.method}] needs `mcp = {{server, tool, args}}` or `webhook = \"https://...\"`"
+            return Delivery("delivered", f"sent via MCP {server}.{tool}")
+        return await self._signed_post(
+            expand_env(route["webhook"]), payload, route.get("secret")
+        )

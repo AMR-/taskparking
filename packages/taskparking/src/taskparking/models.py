@@ -8,25 +8,32 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 # Status lifecycle:
+#   initializing -> waiting             (Events negotiation)
 #   waiting -> waking -> done            (normal)
 #   waiting -> blocked_auth              (upstream can't be reached/authed; notify once, no retry loop)
 #   waiting -> waking -> input_required  (upstream task asked a question; agent is woken to answer)
-#   input_required -> waiting            (answer() forwarded the reply via tasks/update)
+#   input_required -> answering -> waiting (tasks/update acknowledged)
+#                              -> answer_uncertain (no acknowledgment; never replay)
 #   waiting -> failed / cancelled / expired
 #   waking  -> wake_failed               (result is kept; resume() still works; waker can be retried)
+INITIALIZING = "initializing"
 WAITING = "waiting"
 WAKING = "waking"
 DONE = "done"
 WAKE_FAILED = "wake_failed"
+WAKE_UNCERTAIN = "wake_uncertain"  # dispatch was interrupted; automatic re-delivery is unsafe
 BLOCKED_AUTH = "blocked_auth"
 INPUT_REQUIRED = "input_required"
+ANSWERING = "answering"
+ANSWER_UNCERTAIN = "answer_uncertain"
 FAILED = "failed"
 CANCELLED = "cancelled"
 EXPIRED = "expired"
 
-TERMINAL = {DONE, WAKE_FAILED, FAILED, CANCELLED, EXPIRED}
-ACTIVE = {WAITING, BLOCKED_AUTH, INPUT_REQUIRED}   # cancellable; not finished
-POLLING = {WAITING, WAKING}                         # wait() keeps waiting only in these
+TERMINAL = {DONE, WAKE_FAILED, WAKE_UNCERTAIN, FAILED, CANCELLED, EXPIRED}
+ACTIVE = {INITIALIZING, WAITING, BLOCKED_AUTH, INPUT_REQUIRED, ANSWER_UNCERTAIN}
+POLLING = {INITIALIZING, WAITING, WAKING, ANSWERING}  # wait() keeps waiting only in these
+ANSWERABLE = {INPUT_REQUIRED, WAKING, WAKE_FAILED, WAKE_UNCERTAIN}
 
 # wait_kind values
 WAIT_TASK = "task"        # an MCP Tasks handle on an upstream server (proxy / call path)
@@ -85,6 +92,7 @@ class Parked:
     expires_at: float | None = None
     outcome: str | None = None   # intended final status, recorded when the park is claimed for waking
     wake_attempt: str | None = None  # ties an asynchronous wake report to this claim
+    wake_event: str | None = None  # one logical completion, stable across delivery retries
     # ownership (hosted profile). Local parks belong to tenant "local", user "local".
     tenant: str = LOCAL_TENANT
     user_id: str = LOCAL_USER
@@ -99,17 +107,26 @@ class Parked:
     origin_machine: str | None = None
     # a link to the conversation the wake started, when the platform returns one
     wake_link: str | None = None
+    # Internal resolver scope and fingerprint. Old rows have none and use their recorded origin.
+    upstream_scope: str | None = None
+    upstream_cwd: str | None = None
+    upstream_binding: str | None = None
+    wake_started_at: float | None = None  # distinguishes an interrupted dispatch from an unstarted claim
+    # Null means this park predates destination binding. An empty notification map authorizes no deliveries.
+    wake_destination: str | None = field(default=None, repr=False)
+    notify_destinations: dict[str, str] | None = field(default=None, repr=False)
 
     @property
     def needs_input(self) -> bool:
         return (self.status == INPUT_REQUIRED or
-                (self.status in (WAKING, WAKE_FAILED) and self.outcome == INPUT_REQUIRED))
+                (self.status in (WAKING, WAKE_FAILED, WAKE_UNCERTAIN) and self.outcome == INPUT_REQUIRED))
 
     def to_row(self) -> dict[str, Any]:
         d = asdict(self)
         d["check_args"] = json.dumps(self.check_args)
         d["result"] = json.dumps(self.result) if self.result is not None else None
         d["notify"] = json.dumps(self.notify) if self.notify is not None else None
+        d["notify_destinations"] = json.dumps(self.notify_destinations) if self.notify_destinations is not None else None
         return d
 
     @classmethod
@@ -120,6 +137,8 @@ class Parked:
         row["result"] = json.loads(r) if r else None
         n = row.get("notify")
         row["notify"] = json.loads(n) if n else None
+        bindings = row.get("notify_destinations")
+        row["notify_destinations"] = json.loads(bindings) if bindings is not None else None
         known = cls.__dataclass_fields__  # type: ignore[attr-defined]
         return cls(**{k: v for k, v in row.items() if k in known})
 

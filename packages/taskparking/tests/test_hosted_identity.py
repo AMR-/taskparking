@@ -54,10 +54,14 @@ def test_identity_from_claims():
     assert (i.tenant, i.user, i.email, i.name, i.source) == ("t-1", "o-1", "a@x", "A", "oidc")
     i = identity_from_claims({"sub": "s-1"}, h)
     assert (i.tenant, i.user) == ("default", "s-1")
-    i = identity_from_claims({"tp_tenant": "acme", "tp_user": "alice", "tid": "ignored"}, h)
-    assert (i.tenant, i.user, i.source) == ("acme", "alice", "token")
+    i = identity_from_claims({"tp_tenant": "ignored", "tp_user": "ignored", "tid": "acme", "oid": "alice"}, h)
+    assert (i.tenant, i.user, i.source) == ("acme", "alice", "oidc")
     with pytest.raises(IdentityError):
         identity_from_claims({"tid": "t-1"}, h)  # no user
+    with pytest.raises(IdentityError):
+        identity_from_claims({"tid": ["t-1"], "oid": "alice"}, h)
+    with pytest.raises(IdentityError):
+        identity_from_claims({"tid": "t-1", "oid": ["alice"], "sub": "s-1"}, h)
     with pytest.raises(IdentityError):
         identity_from_claims({"tid": "local", "oid": "x"}, h)  # reserved tenant
     h.allowed_tenants = ["t-1"]

@@ -34,6 +34,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import secrets
 import socket
 import ssl
@@ -42,7 +43,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 log = logging.getLogger("taskparking_server.callbacks")
 
@@ -58,6 +59,10 @@ class CallbackRejected(ValueError):
     """The callback URL or secret can't be used (bad shape, http, private address)."""
 
 
+class _CallbackBusy(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class CallbackPolicy:
     """allow_http / allow_private: for local development only (a TaskParking receiver on
@@ -68,10 +73,18 @@ class CallbackPolicy:
     allow_private: bool = False
     timeout_s: float = 10.0
     retry_delays: tuple[float, ...] = RETRY_DELAYS
+    max_in_flight: int = 16
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0 or self.max_in_flight < 1:
+            raise ValueError("callback timeout and max_in_flight must be positive")
+        if any(not math.isfinite(delay) or delay < 0 for delay in self.retry_delays):
+            raise ValueError("callback retry delays must be finite and nonnegative")
 
 
 STRICT = CallbackPolicy()
 LOCAL_DEV = CallbackPolicy(allow_http=True, allow_private=True)
+_DEFAULT_ATTEMPTS = threading.BoundedSemaphore(STRICT.max_in_flight)
 
 
 # -- Standard Webhooks ------------------------------------------------------------------
@@ -82,7 +95,7 @@ def secret_key(secret: str) -> bytes:
         raise CallbackRejected("callback_secret must be a Standard Webhooks secret: whsec_<base64>")
     try:
         key = base64.b64decode(secret[len(SECRET_PREFIX):], validate=True)
-    except binascii.Error:
+    except (binascii.Error, ValueError):
         raise CallbackRejected("callback_secret must be whsec_ followed by base64") from None
     if not 24 <= len(key) <= 64:
         raise CallbackRejected("callback_secret must encode 24 to 64 bytes")
@@ -109,21 +122,33 @@ def check_callback(url: str | None, secret: str | None, policy: CallbackPolicy) 
         if secret is not None:
             raise CallbackRejected("callback_secret needs a callback_url")
         return
-    parts = urlsplit(url)
-    if parts.scheme not in ("https", "http") or not parts.hostname:
-        raise CallbackRejected("callback_url must be an absolute https URL")
+    _callback_parts(url, secret, policy)
+
+
+def _callback_parts(url: str, secret: str | None, policy: CallbackPolicy) -> SplitResult:
+    try:
+        if (not isinstance(url, str) or not url.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+                or "\\" in url or "#" in url):
+            raise ValueError
+        parts = urlsplit(url)
+        if (parts.scheme not in ("https", "http") or not parts.hostname or parts.port == 0
+                or parts.netloc.endswith(":") or "%" in parts.netloc):
+            raise ValueError
+    except ValueError:
+        raise CallbackRejected("callback_url must be an absolute HTTP(S) URL with a valid host and port") from None
     if parts.scheme == "http" and not policy.allow_http:
         raise CallbackRejected("callback_url must use https")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None:
         raise CallbackRejected("callback_url must not contain credentials")
     if secret is not None:
         secret_key(secret)
     try:
-        ip = ipaddress.ip_address(parts.hostname)
+        ipaddress.ip_address(parts.hostname)
     except ValueError:
-        return  # a name: checked when sending, after it resolves
-    if not policy.allow_private and not ip.is_global:
+        return parts  # a name: checked when sending, after it resolves
+    if not policy.allow_private and not _public_ip(parts.hostname):
         raise CallbackRejected("callback_url points at a private or local address")
+    return parts
 
 
 def _public_ip(addr: str) -> bool:
@@ -177,38 +202,60 @@ def post_public_https(url: str, body: bytes, headers: dict[str, str], *,
                       public_hosts=allowed_hosts)
 
 
-def _post_once(url: str, body: bytes, headers: dict[str, str], policy: CallbackPolicy, *,
-               public_hosts: tuple[str, ...] | None = None) -> int:
+def _post_once(url: str | SplitResult, body: bytes, headers: dict[str, str], policy: CallbackPolicy, *,
+               public_hosts: tuple[str, ...] | None = None, deadline: float | None = None) -> int:
     """POST to the validated address with the original Host and TLS server name. No redirects."""
     # Reuse the returned address directly rather than doing a second DNS lookup.
-    parts = urlsplit(url) if public_hosts is None else _public_parts(url, public_hosts)
+    if isinstance(url, SplitResult):
+        parts = url
+    else:
+        parts = urlsplit(url) if public_hosts is None else _public_parts(url, public_hosts)
     host = parts.hostname or ""
     https = parts.scheme == "https"
     port = parts.port or (443 if https else 80)
     addr = _resolve(host, port, policy, strict_dns=public_hosts is not None)
-    if public_hosts is None:
-        sock = socket.create_connection((addr, port), timeout=policy.timeout_s)
-    else:
-        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
-        sock = socket.socket(family, socket.SOCK_STREAM)
-        sock.settimeout(policy.timeout_s)
-    timer = None
-    try:
-        if public_hosts is not None:
-            sock.connect((addr, port))
-        if https:
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host.rstrip("."))
-        if public_hosts is not None:
-            def abort() -> None:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
 
+    def remaining() -> float:
+        if deadline is None:
+            return policy.timeout_s
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("callback attempt timed out")
+        return budget
+
+    budget = remaining()
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    timer = None
+
+    def abort() -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    try:
+        sock.settimeout(budget)
+        if deadline is not None:
+            timer = threading.Timer(budget, abort)
+            timer.daemon = True
+            timer.start()
+        sock.connect((addr, port))
+        if https:
+            context = ssl.create_default_context()
+            if deadline is None:
+                sock = context.wrap_socket(sock, server_hostname=host.rstrip("."))
+            else:
+                sock = context.wrap_socket(sock, server_hostname=host.rstrip("."), do_handshake_on_connect=False)
+                sock.settimeout(remaining())
+                sock.do_handshake()
+        if public_hosts is not None and timer is None:
             timer = threading.Timer(policy.timeout_s, abort)
             timer.daemon = True
             timer.start()
-        conn = http.client.HTTPConnection(host, port, timeout=policy.timeout_s)
+        if deadline is not None:
+            sock.settimeout(remaining())
+        conn = http.client.HTTPConnection(host, port, timeout=remaining())
         conn.sock = sock
         path = parts.path or "/"
         if parts.query:
@@ -219,8 +266,8 @@ def _post_once(url: str, body: bytes, headers: dict[str, str], policy: CallbackP
         conn.request("POST", path, body=body, headers={**headers, "Host": host_header,
                                                        "Content-Length": str(len(body))})
         resp = conn.getresponse()
-        if public_hosts is None:
-            resp.read(64 * 1024)
+        if deadline is not None:
+            resp.close()  # delivery only needs the response status
         return resp.status
     finally:
         if timer is not None:
@@ -242,14 +289,18 @@ def _headers(secret: str | None, message_id: str, body: bytes, subscription_id: 
 
 
 async def send_ticket_callback(url: str, secret: str | None, check_response: dict[str, Any], finished_at: float,
-                               policy: CallbackPolicy = STRICT) -> dict[str, Any]:
+                               policy: CallbackPolicy = STRICT, *,
+                               _attempts: threading.BoundedSemaphore | None = None) -> dict[str, Any]:
     """POST the ticket.finished event, retrying as the module docstring says.
-    Returns {"delivered": bool, "status": int|None, "attempts": n, "error"?}. Never raises."""
+    Returns {"delivered": bool, "status": int|None, "attempts": n, "error"?} for expected delivery failures."""
     try:
-        check_callback(url, secret, policy)
+        parts = _callback_parts(url, secret, policy)
     except CallbackRejected as e:
         return {"delivered": False, "status": None, "attempts": 0, "error": str(e)}
-    body = json.dumps(ticket_finished_event(check_response, finished_at), default=str).encode()
+    try:
+        body = json.dumps(ticket_finished_event(check_response, finished_at), default=str, allow_nan=False).encode()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return {"delivered": False, "status": None, "attempts": 0, "error": "invalid ticket event payload"}
     if len(body) > MAX_BODY:
         return {"delivered": False, "status": None, "attempts": 0,
                 "error": f"event is larger than {MAX_BODY} bytes; the caller should use check_ticket"}
@@ -263,18 +314,41 @@ async def send_ticket_callback(url: str, secret: str | None, check_response: dic
             await asyncio.sleep(delay)
         attempts += 1
         try:
-            status = await asyncio.to_thread(_post_once, url, body, _headers(secret, message_id, body, subscription_id),
-                                             policy)
-        except CallbackRejected as e:
+            status = await _post_async(parts, body, _headers(secret, message_id, body, subscription_id),
+                                       policy, _attempts or _DEFAULT_ATTEMPTS)
+        except (CallbackRejected, _CallbackBusy) as e:
             return {"delivered": False, "status": None, "attempts": attempts, "error": str(e)}
         except (OSError, http.client.HTTPException) as e:
-            status, error = None, f"{type(e).__name__}: {e}"
+            status, error = None, f"callback connection failed ({type(e).__name__})"
             continue
         if 200 <= status < 300:
             return {"delivered": True, "status": status, "attempts": attempts}
-        if 400 <= status < 500 and status not in RETRYABLE_4XX:
+        if status not in RETRYABLE_4XX and not 500 <= status < 600:
             return {"delivered": False, "status": status, "attempts": attempts,
                     "error": f"receiver answered {status}; not retried"}
         error = f"receiver answered {status}"
-    log.warning("callback to %s gave up after %d attempts: %s", urlsplit(url).hostname, attempts, error)
+    log.warning("callback to %s gave up after %d attempts: %s", parts.hostname, attempts, error)
     return {"delivered": False, "status": status, "attempts": attempts, "error": error}
+
+
+async def _post_async(parts: SplitResult, body: bytes, headers: dict[str, str],
+                      policy: CallbackPolicy, slots: threading.BoundedSemaphore) -> int:
+    if not slots.acquire(blocking=False):
+        raise _CallbackBusy("callback delivery is at capacity; use check_ticket")
+    deadline = time.monotonic() + policy.timeout_s
+
+    def post() -> int:
+        try:
+            return _post_once(parts, body, headers, policy, deadline=deadline)
+        finally:
+            # DNS may outlive the deadline; hold its slot until the worker
+            # actually returns, so timeouts never expand the worker budget.
+            slots.release()
+
+    try:
+        worker = asyncio.get_running_loop().run_in_executor(None, post)
+    except BaseException:
+        slots.release()
+        raise
+    worker.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+    return await asyncio.wait_for(asyncio.shield(worker), policy.timeout_s)

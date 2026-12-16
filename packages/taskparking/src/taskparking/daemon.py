@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,20 +26,27 @@ from taskparking.clock import Clock, clock_from_env
 from taskparking.config import Config, UpstreamSpec, load_config
 from taskparking.contacts import ContactsError
 from taskparking.discovery import discover_all
-from taskparking.handoff import HandoffError, validate
-from taskparking.identity import LOCAL, Identity
+from taskparking.handoff import validate
+from taskparking.identity import LOCAL, AccessDenied, Identity
 from taskparking.ipc import DaemonUnavailable, IpcClient, IpcServer
 from taskparking.models import Parked
 from taskparking.notifier import Notifier
 from taskparking.store import Store, make_store
-from taskparking.tasks_adapter import task_id_of
-from taskparking.tenants import Tenants
-from taskparking.upstream import NotTaskCapable, UpstreamError, UpstreamManager, normalize_result
+from taskparking.tasks_adapter import TaskRef, task_id_of
+from taskparking.tenants import TenantSettings, Tenants
+from taskparking.upstream import (
+    UpstreamError,
+    UpstreamManager,
+    UpstreamRoute,
+    normalize_result,
+    project_cwd,
+    upstream_summary,
+)
 from taskparking.wakers import Registry, make_registry
 from taskparking.wakers.relay import RelayWaker
-from taskparking.wakers.targets import TargetWaker, platform_of
+from taskparking.wakers.targets import platform_of
 from taskparking.watcher import Watcher
-from taskparking.webhook_receiver import WebhookReceiver
+from taskparking.webhook_receiver import WebhookReceiver, WebhookStatus
 
 log = logging.getLogger("taskparking.daemon")
 
@@ -121,12 +129,10 @@ class Daemon:
         self.clock = clock or clock_from_env()
         self.store = store or make_store(self.cfg)
         self._started_monotonic = time.monotonic()
-        self._cwds: set[str] = set()
-        self._spec_cache: dict[str, UpstreamSpec] = {}
         self.upstream = UpstreamManager(
             resolve=self.resolve_upstream,
             idle_seconds=self.cfg.daemon.idle_upstream_seconds,
-            active_parks=self.store.active_for_upstream,
+            active_parks=self.store.active_for_upstream_binding,
             in_memory=dict(in_memory_upstreams or {}),
         )
         self.wakers = wakers or make_registry(self.cfg)
@@ -140,6 +146,7 @@ class Daemon:
                                relay_timeout_s=self.cfg.hosted.relay_job_timeout_hours * 3600)
         self._stop = asyncio.Event()
         self._next_retention_sweep: float | None = None
+        self._event_setups: set[asyncio.Task[None]] = set()
         self._ipc: IpcServer | None = None
         self.webhooks: WebhookReceiver | None = None
         if self.cfg.webhook_receiver.enabled:
@@ -149,29 +156,24 @@ class Daemon:
 
     # -- upstream resolution ------------------------------------------------
 
-    def resolve_upstream(self, name: str) -> UpstreamSpec | None:
-        if name not in self._spec_cache:
-            # A miss may be a server added since discovery last ran.
-            self._refresh_upstreams()
-        return self._spec_cache.get(name)
-
-    def _refresh_upstreams(self) -> None:
-        merged: dict[str, UpstreamSpec] = {}
-        if self._cwds:
-            for cwd in sorted(self._cwds):
-                merged.update(discover_all(self.cfg, cwd))
-        else:
-            merged = discover_all(self.cfg, None)
-        self._spec_cache = merged
-
-    def _note_cwd(self, cwd: str | None) -> None:
-        if cwd and cwd not in self._cwds:
-            self._cwds.add(cwd)
-            self._spec_cache = {}
+    def resolve_upstream(self, name: str, cwd: str | None = None, scope: str = "local") -> UpstreamSpec | None:
+        if scope == "hosted" and name not in self.cfg.hosted.ticket_upstreams:
+            return None
+        spec = self.cfg.upstreams.get(name)
+        if spec is None and scope == "local":
+            spec = discover_all(self.cfg, cwd).get(name)
+        if spec is not None and not spec.is_http:
+            # Stdio must start in the same directory after a restart. Discovered
+            # definitions use the caller's project; explicit config never depends on it.
+            base = Path(cwd) if cwd and name not in self.cfg.upstreams else Path.cwd()
+            workdir = Path(spec.cwd).expanduser() if spec.cwd else base
+            spec = replace(spec, cwd=project_cwd(str(base / workdir)))
+        return spec
 
     async def _route_call_tool(self, server: str, tool: str, args: dict[str, Any]) -> Any:
         """Notification routes that go through an MCP tool (e.g. a mail server's send tool)."""
-        return await self.upstream.call_tool(server, tool, args, timeout=30)
+        route = self.upstream.bind(server, scope="operator" if self.cfg.hosted.enabled else "local")
+        return await self.upstream.call_tool(route, tool, args, timeout=30)
 
     def _check_upstream_allowed(self, server: str, identity: Identity) -> None:
         """Signed-in (hosted) callers may only make the daemon call upstreams an admin allowed:
@@ -181,6 +183,29 @@ class Daemon:
         if server not in set(self.cfg.hosted.ticket_upstreams):
             raise ValueError(f"upstream {server!r} is not available to signed-in callers "
                              "([hosted].ticket_upstreams); use a webhook park and give the service webhook_url")
+
+    def _upstream_for_origin(self, server: str, origin: dict[str, Any], identity: Identity,
+                             *, allow_unresolved: bool = False) -> UpstreamRoute:
+        if not isinstance(server, str) or not server:
+            raise ValueError("upstream server must be a nonempty string")
+        self._check_upstream_allowed(server, identity)
+        route = self.upstream.bind(server, cwd=origin.get("cwd"), scope="local" if identity.is_local else "hosted")
+        if not route.available:
+            if not identity.is_local:
+                raise ValueError(f"upstream {server!r} needs an explicit [upstreams.{server}] definition")
+            if not allow_unresolved:
+                raise ValueError(f"unknown upstream {server!r} in the origin project or user config")
+        return route
+
+    def _bind_park(self, p: Parked, wait_on: dict[str, Any], origin: dict[str, Any], identity: Identity) -> None:
+        # A manually supplied local task ID may not have a known definition, as
+        # before. Pin even that missing definition so later discovery cannot reroute it.
+        route = self._upstream_for_origin(wait_on["server"], origin, identity,
+                                          allow_unresolved=p.wait_kind == models.WAIT_TASK)
+        if "upstream_binding" in wait_on and wait_on["upstream_binding"] != route.binding:
+            raise ValueError(f"upstream {route.name!r} binding changed since task submission")
+        p.upstream_server = route.name
+        p.upstream_scope, p.upstream_cwd, p.upstream_binding = route.scope, route.cwd, route.binding
 
     # -- API (every method here is reachable over IPC) ----------------------
 
@@ -198,9 +223,8 @@ class Daemon:
         }
 
     async def discover(self, cwd: str | None = None) -> list[dict[str, Any]]:
-        self._note_cwd(cwd)
-        self._refresh_upstreams()
-        out = [s.redacted() for s in self._spec_cache.values()]
+        out = [upstream_summary(s) for s in discover_all(self.cfg, project_cwd(cwd)).values()
+               if s.name not in self.upstream.in_memory]
         out += [{"name": n, "kind": "in_memory"} for n in self.upstream.in_memory]
         return sorted(out, key=lambda d: d["name"])
 
@@ -218,13 +242,13 @@ class Daemon:
         warnings = validate(handoff)
         ident = identity or LOCAL
         origin = clean_origin(origin)
-        self._note_cwd(origin.get("cwd") if ident.is_local else None)
         now = self.clock.now()
         kind = str(wait_on.get("kind", "")).lower()
         if kind not in models.WAIT_KINDS:
             raise ValueError(f"wait_on.kind must be one of {sorted(models.WAIT_KINDS)}")
         machine = origin.get("machine") if not ident.is_local else None
-        waker, targets, notify = self._park_waker_and_notify(ident, waker, notify, machine)
+        waker, settings, notify = self._park_waker_and_notify(ident, waker, notify, machine)
+        targets = settings.targets if settings is not None else {}
         if waker in targets and not self.wakers.has(waker):
             platform = platform_of(targets[waker])
         elif ident.is_local or machine or origin.get("agent") in LOCAL_AGENTS:
@@ -251,6 +275,10 @@ class Daemon:
             platform=platform,
             origin_machine=machine,
         )
+        p.wake_destination = self.wakers.builtin_binding(waker, self.store)
+        if p.wake_destination is None and settings is not None:
+            p.wake_destination = settings.target_binding(waker, self.store)
+        p.notify_destinations = self.notifier.bind_destinations(p, settings)
         if kind == models.WAIT_TIMER:
             p.wake_at = _parse_when(wait_on, now)
             p.next_poll_at = p.wake_at
@@ -260,13 +288,7 @@ class Daemon:
             for k in ("server", "tool"):
                 if not wait_on.get(k):
                     raise ValueError(f"ticket wait_on needs '{k}'")
-            self._check_upstream_allowed(wait_on["server"], ident)
-            if self.upstream.describe(wait_on["server"]) is None:
-                raise ValueError(
-                    f"unknown upstream {wait_on['server']!r}. Known: "
-                    + ", ".join(d["name"] for d in await self.discover(origin.get("cwd")))
-                )
-            p.upstream_server = wait_on["server"]
+            self._bind_park(p, wait_on, origin, ident)
             p.check_tool = wait_on["tool"]
             p.check_args = dict(wait_on.get("args") or {})
             p.next_poll_at = now + p.poll_interval_s
@@ -278,8 +300,7 @@ class Daemon:
             for k in ("server", "task_id"):
                 if not wait_on.get(k):
                     raise ValueError(f"task wait_on needs '{k}'")
-            self._check_upstream_allowed(wait_on["server"], ident)
-            p.upstream_server = wait_on["server"]
+            self._bind_park(p, wait_on, origin, ident)
             p.upstream_task_id = wait_on["task_id"]
             p.next_poll_at = now + p.poll_interval_s
         elif kind == models.WAIT_EVENT:
@@ -292,22 +313,24 @@ class Daemon:
                 raise ValueError("event wait_on 'arguments' must be an object")
             if delivery not in EVENT_DELIVERY:
                 raise ValueError(f"event wait_on 'delivery' must be one of {sorted(EVENT_DELIVERY)}")
-            self._check_upstream_allowed(wait_on["server"], ident)
-            if self.upstream.describe(wait_on["server"]) is None:
-                raise ValueError(f"unknown upstream {wait_on['server']!r}")
-            p.upstream_server = wait_on["server"]
+            self._bind_park(p, wait_on, origin, ident)
             p.check_tool = str(wait_on["name"])
             p.check_args = {"arguments": arguments, "delivery": delivery}
-            p.next_poll_at = now + p.poll_interval_s
+            p.status = models.INITIALIZING
         if ident.is_local:
             self.store.insert(p)
         else:
             self.store.insert_hosted(p, self.cfg.hosted.max_open_parks_per_user, ident.token_id)
         if kind == models.WAIT_EVENT:
+            setup = asyncio.create_task(self._start_event_park(p))
+            self._event_setups.add(setup)
+            setup.add_done_callback(self._finish_event_setup)
             try:
-                await self._start_event_park(p)
-            except Exception:
-                self.store.delete(p.id)  # never started: no half-made park left behind
+                await asyncio.shield(setup)
+            except (Exception, asyncio.CancelledError):
+                # If the caller went away, the setup task still owns any
+                # in-flight subscription and cleans it up after the reply.
+                self.store.delete(p.id, only_status=models.INITIALIZING)
                 raise
             p = self.store.get(p.id) or p
         log.info("parked %s kind=%s waker=%s origin=%s owner=%s/%s", p.id, kind, waker, origin.get("agent"),
@@ -326,10 +349,10 @@ class Daemon:
                 out["webhook_url"] = url
                 out["webhook_secret"] = p.webhook_secret
                 out["callback"] = {"callback_url": url, "callback_secret": p.webhook_secret}
-                out["next"] += (" Give webhook_url to the system that will finish this; it completes the park with "
-                                "POST <json result> (add ?outcome=failed for a failure). A ticket server that "
-                                "takes callback_url and callback_secret (convention level 3) gets both from "
-                                "`callback`: it then sends a signed MCP Events delivery.")
+                out["next"] += (" Give webhook_url to the system that will finish this; POST <json result> "
+                                'or {"status": "failed", "error": "..."} for a failure. A ticket server that takes '
+                                "callback_url and callback_secret (convention level 3) gets both from `callback`: "
+                                "it then sends a signed MCP Events delivery.")
             else:
                 out["next"] += (" The HTTP webhook receiver is disabled; complete it locally with "
                                 "`taskparking webhook-deliver <token> <json>`, or enable [webhook_receiver] in config.")
@@ -351,15 +374,20 @@ class Daemon:
         """Call an upstream tool with the Tasks extension declared. Returns the
         result if it finishes within inline_wait_s, otherwise parks it."""
         ident = identity or LOCAL
-        self._check_upstream_allowed(server, ident)
         origin = clean_origin(origin)
-        self._note_cwd(origin.get("cwd") if ident.is_local else None)
         inline_wait_s = max(0.0, min(float(inline_wait_s), float(self.cfg.daemon.max_wait_seconds)))
-        try:
-            handle = await self.upstream.call_tool_task(server, tool, args)
-        except NotTaskCapable:
-            result = await self.upstream.call_tool(server, tool, args, timeout=max(inline_wait_s, 1))
-            return {"result": result, "parked": False, "note": "upstream answered inline (not task-capable)"}
+        if handoff is not None:
+            validate(handoff)
+            self._park_waker_and_notify(ident, waker, notify, origin.get("machine") if not ident.is_local else None)
+            if not ident.is_local:
+                self.store.check_hosted_park_capacity(
+                    ident.tenant, ident.user, self.cfg.hosted.max_open_parks_per_user, ident.token_id,
+                )
+        route = self._upstream_for_origin(server, origin, ident)
+        submission = await self.upstream.submit_tool(route, tool, args)
+        handle = submission.task
+        if handle is None:
+            return {"result": submission.result, "parked": False}
         try:
             st = await asyncio.wait_for(handle.wait(timeout=inline_wait_s), timeout=inline_wait_s + 5)
             status = str(getattr(st, "status", st))
@@ -372,21 +400,28 @@ class Daemon:
             return {"result": normalize_result(res), "parked": False}
         if status in ("failed", "cancelled"):
             return {"result": None, "parked": False, "error": f"upstream task {status}"}
-        if not handoff:
-            raise HandoffError(
-                f"{server}.{tool} returned a task that is still running after {inline_wait_s:.0f}s. "
-                "Call again with a `handoff` note so it can be parked."
-            )
-        out = await self.park(
-            handoff=handoff,
-            wait_on={"kind": models.WAIT_TASK, "server": server, "task_id": task_id_of(handle)},
-            origin=origin,
-            waker=waker,
-            label=label,
-            notify=notify,
-            identity=identity,
+        wait_on = {"kind": models.WAIT_TASK, "server": server, "task_id": task_id_of(handle),
+                   "upstream_binding": route.binding}
+        attach = {"parked": False, "wait_on": wait_on,
+                  "next": "The upstream task was already started. Pass this wait_on and a handoff to park; "
+                          "do not call the upstream tool again."}
+        if handoff is None:
+            return attach
+        try:
+            out = await self.park(handoff, wait_on, origin=origin, waker=waker, label=label,
+                                  notify=notify, identity=ident)
+        except AccessDenied:
+            raise
+        except (KeyError, ValueError) as exc:
+            return {**attach, "error": str(exc)}
+        except Exception:  # noqa: BLE001
+            log.exception("could not park an already-submitted upstream task")
+            return {**attach, "error": "could not save the park"}
+        # A TaskRef uses the inline result of tasks/get and can be replaced
+        # when the client that submitted the task is disconnected.
+        self.watcher.handles[out["parked_id"]] = (
+            TaskRef(submission.client, wait_on["task_id"]) if submission.client is not None else handle
         )
-        self.watcher.handles[out["parked_id"]] = handle
         out["parked"] = True
         return out
 
@@ -420,6 +455,10 @@ class Daemon:
                 out["wake_pending"] = True
             out["hint"] = ("the upstream task asked a question (see result.input_requests); "
                            f"call answer(\"{p.id}\", responses) then stop")
+        elif p.status == models.ANSWERING:
+            out["hint"] = "an answer is being sent; do not resend it"
+        elif p.status == models.ANSWER_UNCERTAIN:
+            out["hint"] = watcher_mod.ANSWER_UNCERTAIN_MESSAGE
         elif p.status == models.BLOCKED_AUTH:
             out["hint"] = ("TaskParking could not start or authenticate to the upstream (see last_error). "
                            "Fix the credentials, then cancel_parked and park again.")
@@ -429,6 +468,8 @@ class Daemon:
             out["hint"] = "the upstream outcome is available; the wake has not finished yet"
         elif p.status == models.WAKE_FAILED:
             out["hint"] = "finished, but the waker failed; the result is here, continue the work"
+        elif p.status == models.WAKE_UNCERTAIN:
+            out["hint"] = "delivery may already have happened; use the result here instead of retrying the wake"
         return out
 
     async def list(self, status: str | None = None, server: str | None = None, limit: int = 50,
@@ -489,14 +530,7 @@ class Daemon:
                          identity: Identity | None = None) -> dict[str, Any]:
         if identity is None or identity.is_local:
             raise ValueError("relay_done needs a signed-in identity")
-        job = self.store.finish_relay_job(job_id, identity.tenant, identity.user, bool(ok), report, self.clock.now())
-        if job is None:
-            raise KeyError(f"no open relay job {job_id!r}")
-        changed = False
-        if job["kind"] == "wake" and job.get("parked_id"):
-            changed = await self.watcher.finish_relay_wake(job["parked_id"], bool(ok), report,
-                                                          job["payload"].get("wake_attempt"))
-        return {"job": job_id, "closed": True, "park_updated": changed}
+        return self.watcher.report_relay_job(job_id, identity.tenant, identity.user, ok, report)
 
     def public_webhook_url(self, token: str) -> str | None:
         """Where outside systems POST to complete this park, or None if no receiver is reachable."""
@@ -511,7 +545,7 @@ class Daemon:
         return f"{base}/webhook/{token}"
 
     def _park_waker_and_notify(self, ident: Identity, waker: str | None, notify: list[str] | None,
-                               machine: str | None) -> tuple[str, dict[str, dict[str, Any]], list[str] | None]:
+                               machine: str | None) -> tuple[str, TenantSettings | None, list[str] | None]:
         """Validate the waker and the contact ids against the caller's tenant settings."""
         try:
             settings = self.tenants.get(ident.tenant, ident.user)
@@ -537,10 +571,20 @@ class Daemon:
                 raise ValueError("the relay waker is only for agents parking from a laptop")
         elif waker == "relay":
             raise ValueError("the relay waker is only for hosted parks from a laptop; use command")
-        if not self.wakers.has(waker):
-            self.wakers.resolve(waker, targets)  # raises KeyError listing what exists
-            TargetWaker(waker, targets[waker])  # validates the target definition now, not at wake time
-        return waker, targets, notify
+        self.wakers.resolve(waker, targets)  # validate once, with the registry's configured retry policy
+        return waker, settings, notify
+
+    def _finish_event_setup(self, setup: asyncio.Task[None]) -> None:
+        self._event_setups.discard(setup)
+        if not setup.cancelled():
+            setup.exception()  # the caller may have gone away after starting the setup
+
+    async def _stop_event_setups(self) -> None:
+        if self._event_setups:
+            _, pending = await asyncio.wait(self._event_setups, timeout=5)
+            for setup in pending:
+                setup.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _start_event_park(self, p: Parked) -> None:
         """Subscribe an event park: by webhook when the server offers it and this TaskParking has a
@@ -549,11 +593,12 @@ class Daemon:
         name, args = p.check_tool, dict(p.check_args.get("arguments") or {})
         wanted = p.check_args.get("delivery", "auto")
         try:
-            client = await self.upstream.client(p.upstream_server)
-            modes = await events_adapter.delivery_modes(client, name)
+            route = self.watcher.upstream_for(p)
+            async with asyncio.timeout(watcher_mod.UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+                modes = await events_adapter.delivery_modes(client, name)
         except events_adapter.EventsUnavailable as e:
             raise ValueError(f"{p.upstream_server} can't be waited on with events: {e}") from e
-        except UpstreamError as e:
+        except (UpstreamError, TimeoutError) as e:
             raise ValueError(f"{p.upstream_server}: {e}") from e
         token = secrets.token_urlsafe(24)
         url = self.public_webhook_url(token)
@@ -566,56 +611,100 @@ class Daemon:
         if wanted in ("auto", "webhook") and can_webhook:
             assert url is not None
             secret = stdwebhooks.new_secret()
-            # Stored before subscribing: the server's verification challenge arrives during the call.
-            self.store.set_fields(p.id, webhook_token=token, webhook_secret=secret)
+            # Verification happens during subscribe. Keep the token and URL durable
+            # at that point, but do not expose the park to polling or completion yet.
+            setup = replace(p, check_args={**p.check_args, "delivery": "webhook", "webhook_url": url})
+            interrupted = "park was cancelled or deleted while subscribing"
+            if not self.store.transition(p.id, models.INITIALIZING, models.INITIALIZING,
+                                         check_args=setup.check_args, webhook_token=token, webhook_secret=secret):
+                raise ValueError(interrupted)
+            ready = False
             try:
-                sub = await events_adapter.subscribe_webhook(client, name, args, url, secret, None,
-                                                             watcher_mod.EVENT_TTL_MS)
-            except UpstreamError as e:
-                if wanted == "webhook":
-                    raise ValueError(str(e)) from e
-                log.warning("park %s: webhook subscription failed (%s); polling instead", p.id, e)
-                self.store.set_fields(p.id, webhook_token=None, webhook_secret=None)
-            else:
-                state = {**p.check_args, "delivery": "webhook", "cursor": sub.cursor, "subscription_id": sub.id,
-                         "refresh_before": sub.refresh_before, "webhook_url": url}
-                self.store.set_fields(p.id, check_args=state, next_poll_at=self.watcher.event_renew_at(
-                    sub.refresh_before, self.clock.now()))
-                if self.store.get(p.id) is None:
-                    p.check_args = state
-                    await self.watcher.end_event_subscription(p)
-                    raise ValueError("account was deleted while subscribing")
+                try:
+                    async with asyncio.timeout(watcher_mod.UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+                        sub = await events_adapter.subscribe_webhook(client, name, args, url, secret, None,
+                                                                     watcher_mod.EVENT_TTL_MS)
+                except (UpstreamError, TimeoutError) as e:
+                    if wanted == "webhook":
+                        raise ValueError(str(e)) from e
+                    if not self.store.transition(p.id, models.INITIALIZING, models.INITIALIZING,
+                                                 check_args=p.check_args, webhook_token=None, webhook_secret=None):
+                        raise ValueError(interrupted) from e
+                    log.warning("park %s: webhook subscription failed (%s); polling instead", p.id, e)
+                else:
+                    state = {**setup.check_args, "cursor": sub.cursor, "subscription_id": sub.id,
+                             "refresh_before": sub.refresh_before}
+                    if getattr(sub, "truncated", False):
+                        state["truncated"] = True
+                    ready = self.store.transition(p.id, models.INITIALIZING, models.WAITING, check_args=state,
+                                                  next_poll_at=self.watcher.event_renew_at(
+                                                      sub.refresh_before, self.clock.now()))
+                    if not ready:
+                        raise ValueError(interrupted)
+            finally:
+                if not ready:
+                    self.watcher.end_event_subscription_bg(setup)
+            if ready:
                 return
         if "poll" not in modes:
             raise ValueError(f"can't wait on {name!r}: the server offers {modes}, and TaskParking waits by poll "
                              "or (with a public https receiver) webhook")
         try:
-            first = await events_adapter.poll(client, name, args, None)  # "from now": no events, a cursor
-        except UpstreamError as e:
+            async with asyncio.timeout(watcher_mod.UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+                first = await events_adapter.poll(client, name, args, None)  # "from now": no events, a cursor
+        except (UpstreamError, TimeoutError) as e:
             raise ValueError(str(e)) from e
         state = {**p.check_args, "delivery": "poll", "cursor": first.cursor}
-        self.store.set_fields(p.id, check_args=state,
-                              next_poll_at=self.clock.now() + max(p.poll_interval_s, first.next_poll_s or 0.0))
+        if first.truncated:
+            state["truncated"] = True
+        if not self.store.transition(p.id, models.INITIALIZING, models.WAITING, check_args=state,
+                                     next_poll_at=self.clock.now() + max(p.poll_interval_s, first.next_poll_s or 0.0)):
+            raise ValueError("park was cancelled or deleted while subscribing")
 
-    def _webhook_status(self, token: str) -> str | None:
+    def _webhook_status(self, token: str) -> WebhookStatus | None:
         p = self.store.get_by_webhook_token(token)
-        return p.status if p else None
+        if p is None:
+            return None
+        if p.wait_kind != models.WAIT_EVENT:
+            return WebhookStatus(p.status)
+
+        def record_gap(cursor: str | None) -> bool:
+            current = self.store.get(p.id)
+            if current is None:
+                return False
+            args = {**current.check_args, "truncated": True}
+            if cursor is not None:
+                args["cursor"] = cursor
+            return self.store.transition(p.id, models.WAITING, models.WAITING, check_args=args)
+
+        return WebhookStatus(p.status, negotiated_events=True, record_gap=record_gap)
 
     def _webhook_secret(self, token: str) -> str | None:
         p = self.store.get_by_webhook_token(token)
         return p.webhook_secret if p else None
 
-    async def deliver_webhook(self, token: str, payload: Any = None, failed: bool = False) -> dict[str, Any]:
+    async def deliver_webhook(self, token: str, payload: Any = None, failed: bool = False, *,
+                              wait_for_wake: bool = True) -> dict[str, Any]:
         p = self.store.get_by_webhook_token(token)
         if p is None:
             raise KeyError("no park with that webhook token")
-        ok = await self.watcher.complete(p, models.FAILED if failed else models.DONE, payload)
-        if ok and p.wait_kind == models.WAIT_EVENT:
-            self.watcher.end_event_subscription_bg(p)  # one event was all we wanted
-        return {"parked_id": p.id, "completed": ok}
+        if p.wait_kind == models.WAIT_EVENT and not failed and isinstance(payload, dict) and "eventId" in payload:
+            payload = events_adapter.event_result(payload, truncated=p.check_args.get("truncated", False))
+        task = self.watcher.claim_completion(p, models.FAILED if failed else models.DONE, payload)
+        if task is not None:
+            if p.wait_kind == models.WAIT_EVENT:
+                self.watcher.end_event_subscription_bg(p)  # one event was all we wanted
+            if wait_for_wake:
+                # The local IPC/CLI retains its synchronous response. HTTP
+                # acknowledges the claim without waiting for the dispatch.
+                await asyncio.shield(task)
+        return {"parked_id": p.id, "completed": task is not None}
 
     async def tick(self) -> int:
-        changed = await self.watcher.tick()
+        return await self._tick(wait_for_checks=True)
+
+    async def _tick(self, *, wait_for_checks: bool) -> int:
+        changed = await self.watcher.tick(wait_for_checks=wait_for_checks)
         days = self.cfg.store.retention_days
         now = self.clock.now()
         if days and (self._next_retention_sweep is None or now >= self._next_retention_sweep):
@@ -654,6 +743,8 @@ class Daemon:
 
     async def run(self) -> None:
         self.watcher.recover_stuck()
+        self.watcher.recover_initializing()
+        self.watcher.recover_answers()
         try:
             self.tenants.get(models.LOCAL_TENANT)  # surface a broken contacts file now, not at the first wake
         except Exception as e:  # noqa: BLE001
@@ -678,7 +769,7 @@ class Daemon:
         try:
             while not self._stop.is_set():
                 try:
-                    await self.tick()
+                    await self._tick(wait_for_checks=False)
                 except Exception:  # noqa: BLE001
                     log.exception("tick failed")
                 try:
@@ -691,6 +782,9 @@ class Daemon:
                 await self.webhooks.stop()
             if self.hosted is not None:
                 await self.hosted.stop()
+            await self.watcher.stop_checks()
+            await self._stop_event_setups()
+            await self.watcher.stop_wakes()
             await self.watcher.stop_commands()
             await self.watcher.drain(timeout=10)
             await self.upstream.close_all()
@@ -704,59 +798,55 @@ ALREADY_RUNNING = 3  # exit code: another daemon holds the lock
 
 
 class _Lock:
-    """Single-daemon lock. POSIX: flock on daemon.lock (released automatically when the
-    process dies, so a reboot or SIGKILL never leaves a stale lock, and PID reuse is
-    irrelevant). Windows: PID file with a real liveness query."""
+    """Keep an OS lock for the daemon's lifetime; the file's PID is only metadata."""
 
     def __init__(self, path: Path):
         self.path = path
         self._fd: int | None = None
 
     def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if sys.platform != "win32":
-            import fcntl
-
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(fd)
-                return False
-            os.ftruncate(fd, 0)
-            os.write(fd, str(os.getpid()).encode())
-            self._fd = fd  # keep open for the life of the process
-            return True
-        from taskparking.procs import pid_alive
-
-        if self.path.exists():
-            try:
-                if pid_alive(int(self.path.read_text().strip())):
-                    return False
-            except ValueError:
-                pass
-            try:
-                self.path.unlink()
-            except OSError:
-                return False
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
+        if self._fd is not None:
             return False
-        with os.fdopen(fd, "w") as f:
-            f.write(str(os.getpid()))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                # The range starts at the file position (zero for a newly opened
+                # descriptor); msvcrt permits locking beyond EOF on an empty file.
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, str(os.getpid()).encode())
+        except OSError:
+            os.close(fd)
+            raise
+        self._fd = fd
         return True
 
     def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
         try:
-            if sys.platform != "win32":
-                if self._fd is not None:
-                    os.close(self._fd)  # drops the flock
-                    self._fd = None
-            elif self.path.exists() and self.path.read_text().strip() == str(os.getpid()):
-                self.path.unlink()
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         except OSError:
             pass
+        finally:
+            os.close(fd)
 
 
 def run_daemon(cfg: Config | None = None, foreground: bool = True) -> int:

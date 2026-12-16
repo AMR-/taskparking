@@ -34,6 +34,5 @@ if the delay server runs on another machine.
 
 ## Check
 
-```bash
-uv run python examples/agent_guide/check.py --scenario webhook_push --since 15m
-```
+Use the [scenario checker](../README.md#running-a-scenario) with `--scenario webhook_push`
+and the reported park ID.

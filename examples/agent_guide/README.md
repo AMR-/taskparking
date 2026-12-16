@@ -11,7 +11,7 @@ Use the scenarios to verify its behavior against a predictable upstream.
 | [`TASKPARKING.md`](TASKPARKING.md) | drop-in rules for an agent: when to park, how to write the note, what to do on resume. Add it to `CLAUDE.md` / `AGENTS.md` / a skill. |
 | [`scenarios/`](scenarios/) | prompts that exercise each behavior against [`delay-server`](../delay_server/) |
 | [`run_claude.sh`](run_claude.sh) | sends a scenario prompt to Claude Code using your existing test project and its settings |
-| [`check.py`](check.py) | checks park records and optional output files after a scenario |
+| [`check.py`](check.py) | checks park records and scenario output files after a run |
 
 ## Setup
 
@@ -57,20 +57,29 @@ the wake. The kits don't change the daemon's waker. With the default
 For automatic resume, set up the
 [`command` waker](../../docs/DEPLOYMENT.md#82-command-resume-the-agents-own-session)
 before running the scenario. `short_inline` should answer immediately
-without parking. Read any scenario-specific setup before launching, then
-run the checker:
+without parking. Before launching, read the scenario setup, remove any old
+scenario output files in the test project, and record the time and project:
 
 ```bash
-uv run python examples/agent_guide/check.py --scenario short_inline --since 1m
+STARTED_AT=$(date +%s)
+WORK_DIR=$(cd ~/tp-agent-claude && pwd -P)   # substitute your agent's actual project
 ```
 
-The checker reads `parked.sqlite` from `TASKPARKING_HOME` (default
-`~/.taskparking`). Depending on the scenario, it checks park counts,
-wait kinds, handoff structure, and completion data. Use `--work-dir`
-to check output files where the scenario supports it. Run one scenario
-at a time and set `--since` to cover just that run, so older parks aren't
-counted. Review the agent transcript separately for expected tool calls
-and messages; the checker doesn't see them.
+Then run the checker from the checkout, substituting the reported park ID:
+
+```bash
+uv run python examples/agent_guide/check.py --scenario ticket_park \
+  --started-at "$STARTED_AT" --work-dir "$WORK_DIR" --park-id P-0123abcd
+```
+
+For `two_parallel`, pass both IDs via separate `--park-id` flags. For
+`short_inline`, omit `--park-id`; no database is expected on a fresh install if
+the agent never connects to TaskParking. Use the same TaskParking environment as
+the agent. The checker reads the local SQLite store, not hosted or PostgreSQL
+stores. Run one scenario at a time in the project so extra parks are
+distinguishable. A passing report covers only recorded outcomes and fresh
+artifacts. Review transcripts and side effects separately: for example, no
+recorded park does not prove that `short_inline` actually called `delay`.
 
 ## The scenarios
 
@@ -78,7 +87,7 @@ and messages; the checker doesn't see them.
 |---|---|---|
 | `ticket_park` | the basic case: a 3-minute delay via `start_delay`, park on the ticket | one `ticket` park, `poll_interval_s` ≤ 30, agent stops within 2 tool calls of parking, on resume writes the payload to a file |
 | `timer_park` | "come back at a time": `delay_until` is too long, so park on a timer and ask again | one `timer` park with `at` within 2 min of the requested time; on resume calls `delay` again (short) |
-| `webhook_push` | push instead of poll: webhook park + its `callback` values (`callback_url`, `callback_secret`) | one `webhook` park; completed by the server's signed callback, not by polling; result has `callback: delivered` |
+| `webhook_push` | push instead of poll: webhook park + its `callback` values (`callback_url`, `callback_secret`) | one `webhook` park reaches `done` and records `{"build": 88}` as the result's payload |
 | `short_inline` | **not** parking when it's quick: a 5-second delay | zero parks; the agent just calls `delay` |
 | `two_parallel` | several waits at once | two parks, two notes, agent lists both ids when stopping; on resume for one, reports the other is still waiting |
 | `failure_branch` | following the failure branch of the note | the delay is cancelled mid-way (`cancel_ticket`), park ends `failed`, agent follows the failure branch instead of pretending success |

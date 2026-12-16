@@ -1,5 +1,8 @@
 # TLS in front of hosted TaskParking. Caddy gets and renews the certificate itself.
 #   caddy run --config deploy/hosted/Caddyfile
+# Set [hosted].public_url to https://tp.example.com and use tokens, oidc, or tokens+oidc.
+# Never proxy auth = "none"; keep the backend private and preserve Caddy's default Host
+# and X-Forwarded-* behavior.
 tp.example.com {
 	# The admin API is reached on the internal network, never through this public proxy.
 	respond /admin* 404

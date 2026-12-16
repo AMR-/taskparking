@@ -22,11 +22,19 @@ FastMCP 4 API used:
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
+import json
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Callable
+from weakref import WeakValueDictionary
+
+from mcp_types import CONNECTION_CLOSED, INVALID_REQUEST
 
 from taskparking.config import UpstreamSpec, expand_env
 
@@ -41,6 +49,10 @@ class UpstreamUnknown(UpstreamError):
 
 class UpstreamAuthError(UpstreamError):
     """Could not start or authenticate to the upstream. Park -> blocked_auth."""
+
+
+class UpstreamBindingError(UpstreamAuthError):
+    """A park's upstream is no longer the one authorized at creation."""
 
 
 class NotTaskCapable(UpstreamError):
@@ -76,15 +88,17 @@ def normalize_result(res: Any) -> Any:
         if looks_like_auth_error(error):
             raise UpstreamAuthError(message)
         raise error
-    data = getattr(res, "data", None)
-    if data is not None:
-        return data
     sc = getattr(res, "structured_content", None)
-    if sc:
-        # FastMCP wraps bare returns as {"result": ...}
-        if isinstance(sc, dict) and set(sc) == {"result"}:
+    if sc is not None:
+        # A plain tool payload may also have a single field named "result".
+        fastmcp_meta = (getattr(res, "meta", None) or {}).get("fastmcp")
+        if (isinstance(fastmcp_meta, dict) and fastmcp_meta.get("wrap_result") is True
+                and isinstance(sc, dict) and "result" in sc):
             return sc["result"]
         return sc
+    data = getattr(res, "data", None)
+    if data is not None:
+        return data.model_dump(mode="json") if hasattr(data, "model_dump") else data
     content = getattr(res, "content", None)
     if content:
         texts = [getattr(c, "text", None) for c in content]
@@ -126,45 +140,93 @@ def build_transport(spec: UpstreamSpec, env: dict[str, str] | None = None) -> An
 
 
 @dataclass
+class ToolSubmission:
+    task: Any | None = None
+    result: Any = None
+    client: Any = None
+
+
+@dataclass
 class _Conn:
+    route: UpstreamRoute
     client: Any
     last_used: float
+    in_flight: int = 0
+
+
+@dataclass(frozen=True)
+class UpstreamRoute:
+    name: str
+    scope: str
+    cwd: str | None
+    binding: str
+    spec: UpstreamSpec | None = field(repr=False)
+    in_memory: bool = False
+
+    @property
+    def available(self) -> bool:
+        return self.spec is not None or self.in_memory
+
+
+def project_cwd(cwd: str | None) -> str | None:
+    if not cwd:
+        return None
+    path = Path(cwd)
+    if not path.is_absolute():
+        raise ValueError("upstream origin cwd must be absolute")
+    return os.path.normcase(str(path.resolve()))
+
+
+def upstream_summary(spec: UpstreamSpec) -> dict[str, Any]:
+    # URL paths, arguments, and headers can contain credentials. Do not send them to the model.
+    return {"name": spec.name, "kind": "http" if spec.is_http else "stdio", "source": spec.source}
 
 
 @dataclass
 class UpstreamManager:
-    resolve: Callable[[str], UpstreamSpec | None]
+    resolve: Callable[[str, str | None, str], UpstreamSpec | None]
     idle_seconds: float = 120.0
-    active_parks: Callable[[str], int] = lambda name: 0
+    active_parks: Callable[[str], int] = lambda binding: 0
     # Tests inject FastMCP server instances here; name -> server (in-memory transport).
     in_memory: dict[str, Any] = field(default_factory=dict)
     _conns: dict[str, _Conn] = field(default_factory=dict)
-    _locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    _locks: WeakValueDictionary[str, asyncio.Lock] = field(default_factory=WeakValueDictionary)
 
     def _lock(self, name: str) -> asyncio.Lock:
         return self._locks.setdefault(name, asyncio.Lock())
 
-    def describe(self, name: str) -> dict[str, Any] | None:
-        if name in self.in_memory:
-            return {"name": name, "kind": "in_memory", "source": "in_memory"}
-        spec = self.resolve(name)
-        return spec.redacted() if spec else None
+    def bind(self, name: str, *, cwd: str | None = None, scope: str = "local") -> UpstreamRoute:
+        cwd = project_cwd(cwd) if scope == "local" else None
+        in_memory = scope == "local" and name in self.in_memory
+        spec = None if in_memory else copy.deepcopy(self.resolve(name, cwd, scope))
+        # Fingerprint definitions, not expanded credentials: replacing a reference changes
+        # the binding; rotating the value of the same reference does not.
+        definition = "in_memory" if in_memory else None if spec is None else asdict(spec)
+        wire = json.dumps([1, name, scope, cwd, definition], sort_keys=True, separators=(",", ":"))
+        binding = "v1:" + hashlib.sha256(wire.encode()).hexdigest()
+        return UpstreamRoute(name, scope, cwd, binding, spec, in_memory)
 
-    async def client(self, name: str) -> Any:
+    def describe(self, name: str) -> dict[str, Any] | None:
+        route = self.bind(name)
+        if route.in_memory:
+            return {"name": name, "kind": "in_memory", "source": "in_memory"}
+        return upstream_summary(route.spec) if route.spec else None
+
+    async def client(self, target: str | UpstreamRoute) -> Any:
         """Get (lazily opening) the shared client for an upstream."""
-        async with self._lock(name):
-            conn = self._conns.get(name)
+        route = self.bind(target) if isinstance(target, str) else target
+        name, binding = route.name, route.binding
+        async with self._lock(binding):
+            conn = self._conns.get(binding)
             if conn is not None:
                 conn.last_used = time.time()
                 return conn.client
-            if name in self.in_memory:
+            if route.in_memory:
                 client = _make_client(self.in_memory[name])
             else:
-                spec = self.resolve(name)
+                spec = route.spec
                 if spec is None:
-                    raise UpstreamUnknown(
-                        f"unknown upstream {name!r}: not in TaskParking config and not found in any host MCP config"
-                    )
+                    raise UpstreamUnknown(f"unknown upstream {name!r} in the recorded scope")
                 try:
                     client = _make_client(build_transport(spec))
                 except UpstreamAuthError:
@@ -178,45 +240,75 @@ class UpstreamManager:
                 if isinstance(e, FileNotFoundError) or looks_like_auth_error(e):
                     raise UpstreamAuthError(message) from e
                 raise UpstreamError(message) from e
-            self._conns[name] = _Conn(client=client, last_used=time.time())
+            self._conns[binding] = _Conn(route=route, client=client, last_used=time.time())
             return client
 
-    async def close(self, name: str) -> None:
-        async with self._lock(name):
-            conn = self._conns.pop(name, None)
-        if conn is not None:
+    async def close(self, target: str | UpstreamRoute) -> None:
+        route = self.bind(target) if isinstance(target, str) else target
+        await self._close(route)
+
+    async def _close(self, route: UpstreamRoute, *, expected_client: Any = None,
+                     idle_before: float | None = None) -> bool:
+        async with self._lock(route.binding):
+            conn = self._conns.get(route.binding)
+            if conn is None or (expected_client is not None and conn.client is not expected_client):
+                return False
+            if idle_before is not None and (conn.in_flight or conn.last_used > idle_before
+                                            or self.active_parks(route.binding)):
+                return False
+            self._conns.pop(route.binding)
             try:
                 await conn.client.__aexit__(None, None, None)
             except Exception:  # noqa: BLE001
                 pass
+            return True
 
     async def close_all(self) -> None:
-        for name in list(self._conns):
-            await self.close(name)
+        for conn in list(self._conns.values()):
+            await self.close(conn.route)
 
     async def reap_idle(self, now: float | None = None) -> list[str]:
         """Close connections with no active parks that have been idle past the timeout."""
         now = time.time() if now is None else now
         closed: list[str] = []
-        for name, conn in list(self._conns.items()):
-            if self.active_parks(name) == 0 and now - conn.last_used >= self.idle_seconds:
-                await self.close(name)
-                closed.append(name)
+        for binding, conn in list(self._conns.items()):
+            if now - conn.last_used >= self.idle_seconds and self.active_parks(binding) == 0:
+                if await self._close(conn.route, expected_client=conn.client, idle_before=now - self.idle_seconds):
+                    closed.append(conn.route.name)
         return closed
 
-    async def call_tool(self, name: str, tool: str, args: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
-        client = await self.client(name)
+    @asynccontextmanager
+    async def operation(self, route: UpstreamRoute):
+        """Use a shared client; evict its exact generation after a transport failure, without replay."""
+        client = await self.client(route)
+        conn = self._conns.get(route.binding)
+        if conn is not None and conn.client is client:
+            conn.in_flight += 1
+        else:
+            conn = None
         try:
-            kwargs: dict[str, Any] = {}
-            if timeout is not None:
-                kwargs["timeout"] = timeout
-            res = await client.call_tool(tool, args or {}, **kwargs)
+            yield client
+        except Exception as e:
+            if self._looks_dead(client, e):
+                await self._close(route, expected_client=client)
+            raise
+        finally:
+            if conn is not None:
+                conn.in_flight -= 1
+                conn.last_used = time.time()
+
+    async def call_tool(self, target: str | UpstreamRoute, tool: str, args: dict[str, Any] | None = None,
+                        timeout: float | None = None) -> Any:
+        route = self.bind(target) if isinstance(target, str) else target
+        try:
+            async with self.operation(route) as client:
+                res = await client.call_tool_mcp(tool, args or {}, timeout=timeout)
+        except UpstreamError:
+            raise
         except Exception as e:  # noqa: BLE001
             if looks_like_auth_error(e):
-                raise UpstreamAuthError(f"{name}.{tool}: {e}") from e
-            if self._looks_dead(client, e):
-                await self.close(name)  # next call reconnects / respawns instead of failing forever
-            raise UpstreamError(f"{name}.{tool}: {type(e).__name__}: {e}") from e
+                raise UpstreamAuthError(f"{route.name}.{tool}: {e}") from e
+            raise UpstreamError(f"{route.name}.{tool}: {type(e).__name__}: {e}") from e
         return normalize_result(res)
 
     @staticmethod
@@ -226,22 +318,60 @@ class UpstreamManager:
                 return True
         except Exception:  # noqa: BLE001
             return True
-        s = f"{type(exc).__name__} {exc}".lower()
-        return any(w in s for w in ("closed", "broken pipe", "connection reset", "disconnected", "eof", "not connected"))
+        chain = [exc]
+        seen = set()
+        while chain:
+            error = chain.pop()
+            if id(error) in seen:
+                continue
+            seen.add(id(error))
+            if isinstance(error, (ConnectionError, EOFError)):
+                return True
+            # Protocol refusals are not transport failures, even if they mention a closed task.
+            code = getattr(error, "code", None)
+            if code == CONNECTION_CLOSED or (code == INVALID_REQUEST and str(error) == "Session terminated"):
+                return True
+            if code is None:
+                s = f"{type(error).__name__} {error}".lower()
+                if any(w in s for w in ("closedresource", "brokenresource", "endofstream", "broken pipe",
+                                        "connection reset", "disconnected", "not connected",
+                                        "session task completed unexpectedly")):
+                    return True
+            if error.__cause__ is not None:
+                chain.append(error.__cause__)
+            if isinstance(error, BaseExceptionGroup):
+                chain.extend(error.exceptions)
+        return False
 
-    async def call_tool_task(self, name: str, tool: str, args: dict[str, Any] | None = None) -> Any:
-        """Start an MCP task on the upstream; returns a fastmcp_tasks ToolTask handle."""
-        client = await self.client(name)
+    async def submit_tool(self, target: str | UpstreamRoute, tool: str, args: dict[str, Any] | None = None) -> ToolSubmission:
+        """Send one tools/call, keeping either the inline result or the Tasks handle."""
+        from fastmcp_tasks import ToolTask
+        from fastmcp_tasks.client_models import ClientCreateTaskResult
+        from mcp_types import CallToolResult
+
+        route = self.bind(target) if isinstance(target, str) else target
+        name = route.name
         try:
-            from fastmcp_tasks import call_tool_task  # noqa: WPS433
-        except ImportError as e:
-            raise NotTaskCapable("fastmcp-tasks is not installed in the daemon environment") from e
-        try:
-            return await call_tool_task(client, tool, args or {})
+            async with self.operation(route) as client:
+                # The SDK helper raises on an inline response after sending tools/call.
+                # Keep both response types here so an inline tool is never sent twice.
+                raw = await monitor_session(
+                    client, client.session.call_tool(name=tool, arguments=args or {}, allow_claimed=True)
+                )
+        except UpstreamError:
+            raise
         except Exception as e:  # noqa: BLE001
-            msg = f"{type(e).__name__}: {e}".lower()
             if looks_like_auth_error(e):
                 raise UpstreamAuthError(f"{name}.{tool}: {e}") from e
-            if "task" in msg and ("not" in msg or "support" in msg or "capab" in msg or "extension" in msg):
-                raise NotTaskCapable(f"{name}.{tool}: {e}") from e
             raise UpstreamError(f"{name}.{tool}: {type(e).__name__}: {e}") from e
+        if isinstance(raw, ClientCreateTaskResult):
+            return ToolSubmission(task=ToolTask(client, tool, raw), client=client)
+        if isinstance(raw, CallToolResult):
+            return ToolSubmission(result=normalize_result(raw))
+        raise UpstreamError(f"{name}.{tool}: unsupported tools/call result {type(raw).__name__}")
+
+
+async def monitor_session(client: Any, call: Any) -> Any:
+    """Raw extension requests need the same session-failure monitoring as FastMCP's client methods."""
+    monitor = getattr(client, "_await_with_session_monitoring", None)
+    return await (monitor(call) if monitor is not None else call)

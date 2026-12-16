@@ -21,7 +21,7 @@ NAMES = {"taskparking", "delay-server", "hello-long-running-task-agent"}
 def test_kit_is_discoverable(tmp_path, monkeypatch, agent, extra):
     d = tmp_path / "kit"
     r = subprocess.run([sys.executable, str(SETUP), agent, "--dir", str(d), "--delay-url", "http://127.0.0.1:9/mcp", *extra],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "noglobal"))
     monkeypatch.delenv("CODEX_HOME", raising=False)

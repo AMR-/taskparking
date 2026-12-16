@@ -11,13 +11,9 @@ configuration. Precedence (highest first):
   5. Codex ($CODEX_HOME/config.toml, default ~/.codex)
   6. OpenCode global (~/.config/opencode/opencode.json[c])
 
-Formats verified against public docs 2026-12-03; each parser is defensive and
-skips what it doesn't understand. Entries named "taskparking" are ignored so
-the daemon never discovers itself.
-
-Secrets: env/header values are copied as-is into the UpstreamSpec held in
-memory by the daemon. They are never written to the store or logs
-(UpstreamSpec.redacted()).
+Unsupported or malformed host entries are skipped independently. Entries
+named "taskparking" are ignored so the daemon never discovers itself.
+Connection settings are kept separate from the model-facing summary.
 """
 
 from __future__ import annotations
@@ -26,49 +22,107 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from taskparking.config import Config, UpstreamSpec
+from taskparking.config import Config, ConfigError, UpstreamSpec
 
 SELF_NAMES = {"taskparking", "task-parking", "task_parking"}
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _strip_jsonc(text: str) -> str | None:
+    """Remove comments and trailing commas outside strings, leaving all other syntax to JSON."""
+    out: list[str] = []
+    in_string = escaped = False
+    last = ""
+    comma: int | None = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == "/" and text.startswith(("//", "/*"), i):
+            if text[i + 1] == "/":
+                i += 2
+                while i < len(text) and text[i] not in "\r\n":
+                    i += 1
+            else:
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    return None
+                i = end + 2
+            out.append(" ")  # A comment separates tokens; it must not join them.
+            continue
+        elif char not in " \t\r\n":
+            if char in "]}" and comma is not None:
+                out[comma] = " "
+            comma = len(out) if char == "," and last not in {"", "[", "{"} else None
+            in_string = char == '"'
+            last = char
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _reject_constant(_: str) -> None:
+    raise ValueError("not a JSON number")
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        text = path.read_text()
-    except OSError:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
         return None
-    # tolerate JSONC (OpenCode): strip // and /* */ comments outside strings, trailing commas
-    text = re.sub(r"(?m)^\s*//.*$", "", text)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r",(\s*[}\]])", r"\1", text)
     try:
-        return json.loads(text)
+        data = json.loads(text, parse_constant=_reject_constant)
     except json.JSONDecodeError:
+        patched = _strip_jsonc(text)
+        if patched is None:
+            return None
+        try:
+            data = json.loads(patched, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            return None
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _server_entries(block: Any) -> Iterator[tuple[str, dict[str, Any]]]:
+    if isinstance(block, dict):
+        for name, spec in block.items():
+            if name.strip() and name.lower() not in SELF_NAMES and isinstance(spec, dict):
+                yield name, spec
+
+
+def _host_spec(name: str, spec: dict[str, Any], source: str) -> UpstreamSpec | None:
+    try:
+        return UpstreamSpec.from_config(name, spec | {"spawn": "auto"}, source=source, key=name)
+    except ConfigError:
         return None
 
 
-def _from_mcp_servers_block(block: dict[str, Any], source: str) -> dict[str, UpstreamSpec]:
+def _from_mcp_servers_block(block: Any, source: str) -> dict[str, UpstreamSpec]:
     """Claude Code / .mcp.json shape:
     {"name": {"command": "...", "args": [...], "env": {...}}}
     {"name": {"type": "http"|"sse", "url": "...", "headers": {...}}}
     """
     out: dict[str, UpstreamSpec] = {}
-    for name, spec in (block or {}).items():
-        if not isinstance(spec, dict) or name.lower() in SELF_NAMES:
+    for name, spec in _server_entries(block):
+        kind = spec.get("type")
+        if kind is not None and not isinstance(kind, str):
             continue
-        if spec.get("url"):
-            out[name] = UpstreamSpec(name=name, url=spec["url"], headers=dict(spec.get("headers", {})), source=source)
-        elif spec.get("command"):
-            out[name] = UpstreamSpec(
-                name=name,
-                command=spec["command"],
-                args=list(spec.get("args", [])),
-                env=dict(spec.get("env", {})),
-                cwd=spec.get("cwd"),
-                source=source,
-            )
+        if kind in {"http", "sse"} and not spec.get("url"):
+            continue
+        if found := _host_spec(name, spec, source):
+            out[name] = found
     return out
 
 
@@ -80,9 +134,9 @@ def discover_claude_code(cwd: str | None, home: Path | None = None) -> dict[str,
         return out
     out.update(_from_mcp_servers_block(data.get("mcpServers", {}), "claude_code"))
     # per-project ("local" scope) entries live under projects[<abs cwd>].mcpServers
-    if cwd:
-        proj = (data.get("projects") or {}).get(cwd) or {}
-        out.update(_from_mcp_servers_block(proj.get("mcpServers", {}), "claude_code"))
+    projects = data.get("projects")
+    if cwd and isinstance(projects, dict) and isinstance(proj := projects.get(cwd), dict):
+        out.update(_from_mcp_servers_block(proj.get("mcpServers"), "claude_code"))
     return out
 
 
@@ -110,22 +164,23 @@ def _codex_servers(path: Path, source: str) -> dict[str, UpstreamSpec]:
     enabled = false skips the server."""
     out: dict[str, UpstreamSpec] = {}
     try:
-        data = tomllib.loads(path.read_text())
-    except (OSError, tomllib.TOMLDecodeError):
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, RecursionError):
         return out
-    for name, spec in (data.get("mcp_servers") or {}).items():
-        if not isinstance(spec, dict) or name.lower() in SELF_NAMES or spec.get("enabled") is False:
+    for name, spec in _server_entries(data.get("mcp_servers")):
+        if spec.get("enabled", True) is not True:
             continue
-        if spec.get("url"):
-            headers = dict(spec.get("http_headers", {}) or spec.get("headers", {}))
-            if spec.get("bearer_token_env_var"):
-                headers.setdefault("Authorization", "Bearer ${" + str(spec["bearer_token_env_var"]) + "}")
-            out[name] = UpstreamSpec(name=name, url=spec["url"], headers=headers, source=source)
-        elif spec.get("command"):
-            out[name] = UpstreamSpec(
-                name=name, command=spec["command"], args=list(spec.get("args", [])),
-                env=dict(spec.get("env", {})), cwd=spec.get("cwd"), source=source,
-            )
+        http_headers = spec.get("http_headers", {})
+        normalized = spec if http_headers == {} else spec | {"headers": http_headers}
+        found = _host_spec(name, normalized, source)
+        if found is None:
+            continue
+        if found.is_http and "bearer_token_env_var" in spec:
+            token_var = spec["bearer_token_env_var"]
+            if not isinstance(token_var, str) or not _ENV_NAME.fullmatch(token_var):
+                continue
+            found.headers.setdefault("Authorization", f"Bearer ${{{token_var}}}")
+        out[name] = found
     return out
 
 
@@ -150,26 +205,21 @@ def _opencode_block(data: dict[str, Any], source: str) -> dict[str, UpstreamSpec
         return out
     if isinstance(block.get("servers"), dict):  # OpenCode v2: names live under mcp.servers
         block = block["servers"]
-    for name, spec in block.items():
-        if not isinstance(spec, dict) or name.lower() in SELF_NAMES:
+    for name, spec in _server_entries(block):
+        if spec.get("enabled", True) is not True or spec.get("disabled", False) is not False:
             continue
-        if spec.get("enabled") is False or spec.get("disabled") is True:
+        kind = spec.get("type")
+        if kind is not None and not isinstance(kind, str):
             continue
-        url = spec.get("url")
-        if spec.get("type") == "remote" or url:
-            if not isinstance(url, str) or not url.strip():
+        if kind == "remote" and not spec.get("url"):
+            continue
+        normalized = spec | {"env": spec.get("environment", {})}
+        if isinstance(cmd := spec.get("command"), list):
+            if not cmd:
                 continue
-            headers = spec.get("headers") or {}
-            if isinstance(headers, dict):
-                out[name] = UpstreamSpec(name=name, url=url, headers=dict(headers), source=source)
-        else:
-            cmd = spec.get("command")
-            env = dict(spec.get("environment", {}))
-            if isinstance(cmd, list) and cmd:
-                out[name] = UpstreamSpec(name=name, command=cmd[0], args=list(cmd[1:]), env=env,
-                                         cwd=spec.get("cwd"), source=source)
-            elif isinstance(cmd, str):
-                out[name] = UpstreamSpec(name=name, command=cmd, env=env, cwd=spec.get("cwd"), source=source)
+            normalized.update(command=cmd[0], args=cmd[1:])
+        if found := _host_spec(name, normalized, source):
+            out[name] = found
     return out
 
 

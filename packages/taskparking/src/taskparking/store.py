@@ -1,9 +1,7 @@
-"""Park store: SQLite (default) or Postgres (hosted, several instances).
+"""Park store: SQLite (default) or Postgres (hosted).
 
-Single-writer per process. The front never touches the DB directly; it goes
-through IPC (or HTTP, hosted). Status transitions are compare-and-swap so a
-park is never woken twice even if two watcher ticks (or two hosted
-instances sharing one Postgres) overlap.
+The front uses IPC (or HTTP, hosted) instead of touching the database directly.
+Status transitions are compare-and-swap: each wake attempt has one claimant.
 
 Both backends run the same SQL. Statements are written with `?` placeholders;
 the Postgres store rewrites them to `%s`. No statement contains a literal `?`.
@@ -11,11 +9,13 @@ the Postgres store rewrites them to `%s`. No statement contains a literal `?`.
 
 from __future__ import annotations
 
+import hmac
 import json
 import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS parked (
     expires_at {REAL},
     outcome TEXT,
     wake_attempt TEXT,
+    wake_event TEXT,
     tenant TEXT NOT NULL DEFAULT 'local',
     user_id TEXT NOT NULL DEFAULT 'local',
     user_email TEXT,
@@ -59,11 +60,18 @@ CREATE TABLE IF NOT EXISTS parked (
     notify TEXT,
     platform TEXT,
     origin_machine TEXT,
-    wake_link TEXT
+    wake_link TEXT,
+    upstream_scope TEXT,
+    upstream_cwd TEXT,
+    upstream_binding TEXT,
+    wake_started_at {REAL},
+    wake_destination TEXT,
+    notify_destinations TEXT
 );
 CREATE INDEX IF NOT EXISTS parked_status_idx ON parked(status, next_poll_at);
 CREATE INDEX IF NOT EXISTS parked_webhook_idx ON parked(webhook_token);
 CREATE INDEX IF NOT EXISTS parked_owner_idx ON parked(tenant, user_id, created_at);
+CREATE INDEX IF NOT EXISTS parked_upstream_binding_idx ON parked(upstream_binding, status);
 CREATE TABLE IF NOT EXISTS notify_log (
     id TEXT PRIMARY KEY,
     parked_id TEXT NOT NULL,
@@ -72,9 +80,12 @@ CREATE TABLE IF NOT EXISTS notify_log (
     contact TEXT NOT NULL,
     method TEXT NOT NULL,
     ok INTEGER NOT NULL,
-    detail TEXT
+    detail TEXT,
+    state TEXT,
+    relay_job_id TEXT
 );
 CREATE INDEX IF NOT EXISTS notify_log_park_idx ON notify_log(parked_id, at);
+CREATE INDEX IF NOT EXISTS notify_log_relay_idx ON notify_log(relay_job_id);
 CREATE TABLE IF NOT EXISTS relay_jobs (
     id TEXT PRIMARY KEY,
     tenant TEXT NOT NULL,
@@ -88,10 +99,12 @@ CREATE TABLE IF NOT EXISTS relay_jobs (
     claimed_at {REAL},
     done_at {REAL},
     ok INTEGER,
-    report TEXT
+    report TEXT,
+    report_park_updated INTEGER
 );
 CREATE INDEX IF NOT EXISTS relay_jobs_owner_idx ON relay_jobs(tenant, user_id, done_at);
 CREATE INDEX IF NOT EXISTS relay_jobs_park_idx ON relay_jobs(parked_id);
+CREATE INDEX IF NOT EXISTS relay_jobs_cursor_idx ON relay_jobs(tenant, user_id, created_at, id);
 CREATE TABLE IF NOT EXISTS relays (
     tenant TEXT NOT NULL,
     user_id TEXT NOT NULL,
@@ -121,6 +134,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 CREATE INDEX IF NOT EXISTS api_tokens_owner_idx ON api_tokens(tenant, user_id);
 CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS destination_binding_key (id INTEGER PRIMARY KEY, secret TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS targets (
     id TEXT PRIMARY KEY,
     tenant TEXT NOT NULL,
@@ -131,6 +145,7 @@ CREATE TABLE IF NOT EXISTS targets (
     spec_json TEXT NOT NULL,
     secret_ciphertext TEXT,
     created_at {REAL} NOT NULL,
+    revision TEXT,
     CHECK (kind != 'notify_route' OR type = 'webhook')
 );
 CREATE UNIQUE INDEX IF NOT EXISTS targets_scope_idx ON targets (tenant, COALESCE(user_id, ''), name);
@@ -144,12 +159,15 @@ COLUMNS = [
     "next_poll_at", "attempts", "last_error", "result", "waker", "woken_at",
     "expires_at", "outcome", "tenant", "user_id", "user_email", "label", "notify", "platform",
     "origin_machine", "wake_link", "webhook_secret", "wake_attempt", "finalized_at",
+    "upstream_scope", "upstream_cwd", "upstream_binding", "wake_started_at",
+    "wake_destination", "notify_destinations", "wake_event",
 ]
 
 # Columns added after v0.1's schema; older stores get them with ALTER TABLE on open.
 ADDED_COLUMNS: dict[str, str] = {
     "outcome": "TEXT",
     "wake_attempt": "TEXT",
+    "wake_event": "TEXT",
     "tenant": "TEXT NOT NULL DEFAULT 'local'",
     "user_id": "TEXT NOT NULL DEFAULT 'local'",
     "user_email": "TEXT",
@@ -160,9 +178,14 @@ ADDED_COLUMNS: dict[str, str] = {
     "wake_link": "TEXT",
     "webhook_secret": "TEXT",
     "finalized_at": "{REAL}",
+    "upstream_scope": "TEXT",
+    "upstream_cwd": "TEXT",
+    "upstream_binding": "TEXT",
+    "wake_started_at": "{REAL}",
+    "wake_destination": "TEXT",
+    "notify_destinations": "TEXT",
 }
 
-JSON_COLUMNS = ("check_args", "result", "notify")
 _ANY_ATTEMPT = object()
 
 
@@ -170,7 +193,7 @@ def _jsonify(fields: dict[str, Any]) -> dict[str, Any]:
     out = dict(fields)
     if "check_args" in out:
         out["check_args"] = json.dumps(out["check_args"] or {})
-    for k in ("result", "notify"):
+    for k in ("result", "notify", "notify_destinations"):
         if k in out:
             out[k] = json.dumps(out[k]) if out[k] is not None else None
     return out
@@ -189,6 +212,22 @@ def _job(r: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
     return d
+
+
+def _queued_notification_detail(job_id: str) -> str:
+    return f"queued for relay as {job_id}; delivery not confirmed"
+
+
+def _relay_notification_result(ok: bool, timed_out: bool) -> tuple[str, str]:
+    if ok:
+        return "delivered", "relay confirmed notification delivery"
+    return "failed", "relay notification timed out" if timed_out else "relay could not deliver notification"
+
+
+@dataclass(frozen=True)
+class RelaySettlement:
+    job: dict[str, Any]
+    updated_park: Parked | None  # only set on the first successful transition, for notification
 
 
 class Store:
@@ -231,9 +270,50 @@ class Store:
             for name, decl in ADDED_COLUMNS.items():
                 if name not in cols:  # stores created by an older version
                     self._conn.execute(f"ALTER TABLE parked ADD COLUMN {name} {decl.format(REAL=self.REAL)}")
+            if "wake_started_at" not in cols:
+                # Old in-flight rows did not record whether dispatch had started.
+                self._execute("UPDATE parked SET wake_started_at = created_at WHERE status = ?", [models.WAKING])
+            if "report_park_updated" not in self._existing_columns("relay_jobs"):
+                self._conn.execute("ALTER TABLE relay_jobs ADD COLUMN report_park_updated INTEGER")
+            if "revision" not in self._existing_columns("targets"):
+                self._conn.execute("ALTER TABLE targets ADD COLUMN revision TEXT")
+            notify_cols = self._existing_columns("notify_log")
+            if "state" not in notify_cols:
+                self._conn.execute("ALTER TABLE notify_log ADD COLUMN state TEXT")
+            if "relay_job_id" not in notify_cols:
+                self._conn.execute("ALTER TABLE notify_log ADD COLUMN relay_job_id TEXT")
+                self._migrate_relay_notifications()
+            key = self._one("SELECT secret FROM destination_binding_key WHERE id = 1")
+            if key is None:
+                secret = secrets.token_hex(32)
+                self._execute("INSERT INTO destination_binding_key (id, secret) VALUES (1, ?)", [secret])
+            else:
+                secret = key["secret"]
+            self._destination_binding_key = bytes.fromhex(secret)
             for s in statements:
                 if not s.startswith("CREATE TABLE"):
                     self._conn.execute(s)
+
+    def _migrate_relay_notifications(self) -> None:
+        for row in self._all(
+            "SELECT n.id, j.id AS job_id, j.ok, j.done_at FROM notify_log n "
+            "JOIN relay_jobs j ON j.parked_id = n.parked_id AND j.kind = 'notify' "
+            "WHERE n.method = 'desktop' AND n.ok = 0 "
+            "AND n.detail = ('queued for relay as ' || j.id || '; delivery not confirmed')"
+        ):
+            ok = bool(row["ok"])
+            if row["done_at"] is None:
+                state, detail = "queued", _queued_notification_detail(row["job_id"])
+            else:
+                # Legacy reports have no reliable timeout marker; both kinds of failure stay failed.
+                state, detail = _relay_notification_result(ok, timed_out=False)
+            self._execute("UPDATE notify_log SET relay_job_id = ?, state = ?, ok = ?, detail = ? WHERE id = ?",
+                          [row["job_id"], state, int(ok), detail, row["id"]])
+
+    def destination_fingerprint(self, *parts: Any) -> str:
+        """Keyed so exported fingerprints are not usable to guess static configuration secrets."""
+        message = json.dumps(parts, sort_keys=True, default=str).encode()
+        return hmac.digest(self._destination_binding_key, message, "sha256").hex()
 
     def _execute(self, sql: str, params: Iterable[Any] = ()) -> Any:
         with self._lock:
@@ -343,12 +423,12 @@ class Store:
 
     def put_target(self, row: dict[str, Any]) -> None:
         self._execute(
-            "INSERT INTO targets (id, tenant, user_id, kind, name, type, spec_json, secret_ciphertext, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, COALESCE(user_id, ''), name) DO UPDATE SET "
+            "INSERT INTO targets (id, tenant, user_id, kind, name, type, spec_json, secret_ciphertext, created_at, revision) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, COALESCE(user_id, ''), name) DO UPDATE SET "
             "kind = excluded.kind, type = excluded.type, spec_json = excluded.spec_json, "
-            "secret_ciphertext = excluded.secret_ciphertext",
-            [row[k] for k in ("id", "tenant", "user_id", "kind", "name", "type", "spec_json",
-                              "secret_ciphertext", "created_at")],
+            "secret_ciphertext = excluded.secret_ciphertext, revision = excluded.revision",
+            [*(row[k] for k in ("id", "tenant", "user_id", "kind", "name", "type", "spec_json",
+                               "secret_ciphertext", "created_at")), secrets.token_hex(16)],
         )
 
     def delete_target(self, tenant: str, user_id: str, name: str) -> bool:
@@ -406,10 +486,10 @@ class Store:
         while True:
             with self.transaction():
                 rows = self._all(
-                    "SELECT id FROM parked WHERE status IN (?, ?, ?, ?) "
+                    "SELECT id FROM parked WHERE status IN (?, ?, ?, ?, ?) "
                     "AND COALESCE(finalized_at, woken_at, created_at) < ? "
                     "ORDER BY COALESCE(finalized_at, woken_at, created_at), id LIMIT 500" + locking,
-                    [models.DONE, models.FAILED, models.EXPIRED, models.CANCELLED, before],
+                    [models.DONE, models.FAILED, models.EXPIRED, models.CANCELLED, models.WAKE_UNCERTAIN, before],
                 )
                 if not rows:
                     return count
@@ -432,20 +512,25 @@ class Store:
         if not user or user["status"] == "suspended":
             raise AccessDenied("user is suspended")
 
+    def check_hosted_park_capacity(self, tenant: str, user_id: str, default_limit: int,
+                                   token_id: str | None = None) -> None:
+        """Check eligibility without reserving a slot; insertion repeats this under the owner lock."""
+        if token_id:
+            self.check_live_token(tenant, user_id, token_id)
+        user = self.get_user(tenant, user_id)
+        if user and user["status"] == "suspended":
+            from taskparking.identity import AccessDenied
+
+            raise AccessDenied("user is suspended")
+        limit = user["max_open_parks"] if user and user["max_open_parks"] is not None else default_limit
+        if self.count_open(tenant, user_id) >= limit:
+            raise ValueError(f"you have reached your limit of {limit} unfinished parks; "
+                             "cancel some with cancel_parked")
+
     def insert_hosted(self, p: Parked, default_limit: int, token_id: str | None = None) -> None:
         with self.transaction():
             self.lock_owner(p.tenant, p.user_id)
-            if token_id:
-                self.check_live_token(p.tenant, p.user_id, token_id)
-            user = self.get_user(p.tenant, p.user_id)
-            if user and user["status"] == "suspended":
-                from taskparking.identity import AccessDenied
-
-                raise AccessDenied("user is suspended")
-            limit = user["max_open_parks"] if user and user["max_open_parks"] is not None else default_limit
-            if self.count_open(p.tenant, p.user_id) >= limit:
-                raise ValueError(f"you have reached your limit of {limit} unfinished parks; "
-                                 "cancel some with cancel_parked")
+            self.check_hosted_park_capacity(p.tenant, p.user_id, default_limit, token_id)
             self.insert(p)
 
     def insert(self, p: Parked) -> None:
@@ -475,6 +560,14 @@ class Store:
         sets = ", ".join(f"{k} = ?" for k in fields)
         self._execute(f"UPDATE parked SET {sets} WHERE id = ?", [*fields.values(), parked_id])
 
+    def pin_upstream_binding(self, parked_id: str, scope: str, cwd: str | None, binding: str) -> bool:
+        """A legacy row can adopt its recorded scope's current binding exactly once."""
+        return self._execute(
+            "UPDATE parked SET upstream_scope = ?, upstream_cwd = ?, upstream_binding = ? "
+            "WHERE id = ? AND upstream_binding IS NULL AND upstream_scope IS NULL AND upstream_cwd IS NULL",
+            [scope, cwd, binding, parked_id],
+        ).rowcount == 1
+
     def transition(self, parked_id: str, from_status: str | Iterable[str], to_status: str, *,
                    expected_attempt: object = _ANY_ATTEMPT, **fields: Any) -> bool:
         """Compare-and-swap status, optionally limited to a particular wake attempt."""
@@ -500,8 +593,11 @@ class Store:
             f"UPDATE parked SET status = ?{extra} WHERE id = ? AND status IN ({placeholders}){attempt_clause}", params)
         return cur.rowcount == 1
 
-    def delete(self, parked_id: str) -> None:
-        self._execute("DELETE FROM parked WHERE id = ?", [parked_id])
+    def delete(self, parked_id: str, *, only_status: str | None = None) -> None:
+        if only_status is None:
+            self._execute("DELETE FROM parked WHERE id = ?", [parked_id])
+        else:
+            self._execute("DELETE FROM parked WHERE id = ? AND status = ?", [parked_id, only_status])
 
     # -- reads --------------------------------------------------------------
 
@@ -516,18 +612,31 @@ class Store:
     def due(self, now: float) -> list[Parked]:
         """Waiting parks whose next poll time has arrived, plus any active park past its expiry
         (so blocked_auth / input_required / hourly webhook parks still expire on time)."""
-        active = ", ".join("?" for _ in models.ACTIVE)
+        expirable = sorted(models.ACTIVE - {models.INITIALIZING})
+        active = ", ".join("?" for _ in expirable)
         rows = self._all(
             "SELECT * FROM parked WHERE (status = ? AND next_poll_at <= ?) "
             f"OR (status IN ({active}) AND expires_at IS NOT NULL AND expires_at <= ?) "
             "ORDER BY next_poll_at",
-            [models.WAITING, now, *sorted(models.ACTIVE), now],
+            [models.WAITING, now, *expirable, now],
         )
         return [Parked.from_row(_row(r)) for r in rows]
 
     def stuck_waking(self) -> list[Parked]:
         rows = self._all("SELECT * FROM parked WHERE status = ?", [models.WAKING])
         return [Parked.from_row(_row(r)) for r in rows]
+
+    def initializing_events(self) -> list[Parked]:
+        rows = self._all("SELECT * FROM parked WHERE status = ? AND wait_kind = ?",
+                         [models.INITIALIZING, models.WAIT_EVENT])
+        return [Parked.from_row(_row(r)) for r in rows]
+
+    def recover_answers(self, error: str) -> int:
+        """Only on startup: an interrupted tasks/update must not be sent again."""
+        return self._execute(
+            "UPDATE parked SET status = ?, last_error = ? WHERE status = ?",
+            [models.ANSWER_UNCERTAIN, error, models.ANSWERING],
+        ).rowcount
 
     def list(self, status: str | None = None, upstream_server: str | None = None, limit: int = 100,
              tenant: str | None = None, user_id: str | None = None) -> list[Parked]:
@@ -557,7 +666,7 @@ class Store:
 
     def count_open(self, tenant: str, user_id: str) -> int:
         """Parks of one owner that aren't finished (for the hosted per-user cap)."""
-        open_statuses = sorted(models.ACTIVE | {models.WAKING})
+        open_statuses = sorted(models.ACTIVE | {models.WAKING, models.ANSWERING})
         qs = ", ".join("?" for _ in open_statuses)
         row = self._one(f"SELECT COUNT(*) AS n FROM parked WHERE tenant = ? AND user_id = ? AND status IN ({qs})",
                         [tenant, user_id, *open_statuses])
@@ -565,10 +674,15 @@ class Store:
 
     def active_for_upstream(self, upstream_server: str) -> int:
         row = self._one(
-            # waiting, waking AND input_required: an input_required park's task handle lives on
-            # this connection, so the idle reaper must not close it
-            "SELECT COUNT(*) AS n FROM parked WHERE upstream_server = ? AND status IN (?, ?, ?)",
-            [upstream_server, models.WAITING, models.WAKING, models.INPUT_REQUIRED],
+            "SELECT COUNT(*) AS n FROM parked WHERE upstream_server = ? AND status IN (?, ?, ?, ?)",
+            [upstream_server, models.WAITING, models.WAKING, models.INPUT_REQUIRED, models.ANSWERING],
+        )
+        return int(dict(row)["n"])
+
+    def active_for_upstream_binding(self, binding: str) -> int:
+        row = self._one(
+            "SELECT COUNT(*) AS n FROM parked WHERE upstream_binding = ? AND status IN (?, ?, ?, ?, ?)",
+            [binding, models.INITIALIZING, models.WAITING, models.WAKING, models.INPUT_REQUIRED, models.ANSWERING],
         )
         return int(dict(row)["n"])
 
@@ -584,13 +698,16 @@ class Store:
                 yield self._one("SELECT id FROM parked WHERE id = ?" + lock, [parked_id]) is not None
 
     def log_notification(self, parked_id: str, at: float, event: str, contact: str, method: str,
-                         ok: bool, detail: str | None = None, *, require_park: bool = False) -> None:
+                         ok: bool, detail: str | None = None, *, require_park: bool = False,
+                         relay_job_id: str | None = None) -> None:
         with self._existing_park(parked_id if require_park else None) as exists:
             if exists:
+                state = "queued" if relay_job_id else "delivered" if ok else "failed"
                 self._execute(
-                    "INSERT INTO notify_log (id, parked_id, at, event, contact, method, ok, detail) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    [secrets.token_hex(8), parked_id, at, event, contact, method, int(bool(ok)), (detail or "")[:1000]],
+                    "INSERT INTO notify_log (id, parked_id, at, event, contact, method, ok, detail, state, relay_job_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [secrets.token_hex(8), parked_id, at, event, contact, method, int(bool(ok)), (detail or "")[:1000],
+                     state, relay_job_id],
                 )
 
     def notifications(self, parked_id: str) -> list[dict[str, Any]]:
@@ -617,6 +734,17 @@ class Store:
             )
         return job_id
 
+    def enqueue_relay_notification(self, p: Parked, machine: str | None, payload: dict[str, Any],
+                                   event: str, contact: str, now: float) -> tuple[str, str]:
+        """Make the relay job and its queued log entry visible together."""
+        with self._existing_park(p.id) as exists:
+            if not exists:
+                raise KeyError("park was deleted before relay delivery")
+            job_id = self.enqueue_relay_job(p.tenant, p.user_id, machine, p.id, "notify", payload, now)
+            detail = _queued_notification_detail(job_id)
+            self.log_notification(p.id, now, event, contact, "desktop", False, detail, relay_job_id=job_id)
+        return job_id, detail
+
     def claim_relay_jobs(self, tenant: str, user_id: str, machine: str, now: float, lease_s: float,
                          limit: int = 10) -> list[dict[str, Any]]:
         """Jobs for this user that this machine may run (its own, or machine-less ones), not done.
@@ -627,7 +755,7 @@ class Store:
         rows = self._all(
             "SELECT * FROM relay_jobs WHERE tenant = ? AND user_id = ? AND done_at IS NULL "
             "AND (machine IS NULL OR machine = ?) AND (claimed_at IS NULL OR (kind = 'notify' AND claimed_at < ?)) "
-            "ORDER BY created_at LIMIT ?",
+            "ORDER BY created_at, id LIMIT ?",
             [tenant, user_id, machine, stale, limit],
         )
         claimed = []
@@ -644,46 +772,115 @@ class Store:
         return claimed
 
     def relay_jobs_since(self, tenant: str, user_id: str, machine: str, after: float,
-                         limit: int = 10) -> list[dict[str, Any]]:
-        """Open, unclaimed jobs this machine may run that were queued after `after` (the relay's
-        event cursor). Read-only: claiming stays with claim_relay_jobs."""
+                         limit: int = 10, *, after_id: str | None = None) -> list[dict[str, Any]]:
+        """Read only: a full cursor disambiguates jobs queued at the same time."""
+        cursor = "created_at >= ?" if after_id is None else "(created_at, id) > (?, ?)"
+        boundary = [after] if after_id is None else [after, after_id]
         rows = self._all(
             "SELECT * FROM relay_jobs WHERE tenant = ? AND user_id = ? AND done_at IS NULL AND claimed_at IS NULL "
-            "AND (machine IS NULL OR machine = ?) AND created_at > ? ORDER BY created_at LIMIT ?",
-            [tenant, user_id, machine, after, limit],
+            f"AND (machine IS NULL OR machine = ?) AND {cursor} ORDER BY created_at, id LIMIT ?",
+            [tenant, user_id, machine, *boundary, limit],
         )
         return [_job(r) for r in rows]
 
     def finish_relay_job(self, job_id: str, tenant: str, user_id: str, ok: bool, report: Any,
                          now: float) -> dict[str, Any] | None:
-        """Close a job. Scoped to its owner; returns the job, or None if not found / already closed."""
-        cur = self._execute(
-            "UPDATE relay_jobs SET done_at = ?, ok = ?, report = ? WHERE id = ? AND tenant = ? AND user_id = ? "
-            "AND done_at IS NULL",
-            [now, int(bool(ok)), json.dumps(report, default=str), job_id, tenant, user_id],
-        )
-        if cur.rowcount != 1:
-            return None
-        row = self._one("SELECT * FROM relay_jobs WHERE id = ?", [job_id])
-        return _job(row) if row else None
+        settled = self.report_relay_job(job_id, tenant, user_id, ok, report, now)
+        return settled.job if settled is not None else None
 
-    def open_relay_job(self, parked_id: str, kind: str = "wake") -> dict[str, Any] | None:
-        row = self._one(
+    def report_relay_job(self, job_id: str, tenant: str, user_id: str, ok: bool, report: Any,
+                         now: float) -> RelaySettlement | None:
+        """Close a job and settle its wake or notification in one transaction; accept exact report replays."""
+        if type(ok) is not bool:
+            raise ValueError("relay report needs a boolean ok field")
+        return self._settle_relay_job(job_id, now, owner=(tenant, user_id), ok=ok, report=report)
+
+    def open_relay_job(self, parked_id: str, kind: str = "wake", *,
+                       wake_attempt: object = _ANY_ATTEMPT) -> dict[str, Any] | None:
+        rows = self._all(
             "SELECT * FROM relay_jobs WHERE parked_id = ? AND kind = ? AND done_at IS NULL ORDER BY created_at DESC",
             [parked_id, kind],
         )
-        return _job(row) if row else None
+        for row in rows:
+            job = _job(row)
+            if wake_attempt is _ANY_ATTEMPT or job["payload"].get("wake_attempt") == wake_attempt:
+                return job
+        return None
 
     def overdue_relay_jobs(self, created_before: float) -> list[dict[str, Any]]:
         rows = self._all("SELECT * FROM relay_jobs WHERE done_at IS NULL AND created_at < ?", [created_before])
         return [_job(r) for r in rows]
 
     def expire_relay_job(self, job_id: str, now: float, reason: str) -> bool:
-        cur = self._execute(
-            "UPDATE relay_jobs SET done_at = ?, ok = 0, report = ? WHERE id = ? AND done_at IS NULL",
-            [now, json.dumps({"error": reason}), job_id],
-        )
-        return cur.rowcount == 1
+        return self._settle_relay_job(job_id, now, report={"error": reason}) is not None
+
+    def timeout_relay_job(self, job_id: str, now: float, timeout_s: float) -> RelaySettlement | None:
+        return self._settle_relay_job(job_id, now, timeout_s=timeout_s)
+
+    def _settle_relay_job(self, job_id: str, now: float, *, owner: tuple[str, str] | None = None,
+                          ok: bool = False, report: Any = None, timeout_s: float | None = None
+                          ) -> RelaySettlement | None:
+        locking = " FOR UPDATE" if self.backend == "postgres" else ""
+        sql, params = "SELECT * FROM relay_jobs WHERE id = ?", [job_id]
+        if owner is not None:
+            sql += " AND tenant = ? AND user_id = ?"
+            params.extend(owner)
+        with self.transaction():
+            seed = self._one(sql, params)
+            if seed is None:
+                return None
+            p = None
+            if seed["parked_id"]:
+                # Account and retention cleanup lock parks before touching jobs.
+                row = self._one("SELECT * FROM parked WHERE id = ? AND tenant = ? AND user_id = ?" + locking,
+                                [seed["parked_id"], seed["tenant"], seed["user_id"]])
+                if row is not None and seed["kind"] == "wake":
+                    p = Parked.from_row(_row(row))
+            row = self._one(sql + locking, params)
+            if row is None:
+                return None
+            job = _job(row)
+            if timeout_s is not None:
+                claimed = job["claimed_at"] is not None
+                action = "wake" if job["kind"] == "wake" else "notification"
+                reason = f"relay did not finish the {action}" if claimed else "no relay picked up the job"
+                report = {"error": f"{reason} within {timeout_s / 3600:g} h "
+                                   f"(is `taskparking relay` running on {job['machine']}?)"}
+                if claimed and job["kind"] == "wake":
+                    report["error"] += "; the relay claimed this wake and may already have run it"
+            encoded = json.dumps(report, sort_keys=True, default=str)
+            if job["done_at"] is not None:
+                if (owner is not None and job["report_park_updated"] is not None
+                        and row["report"] == encoded and job["ok"] == int(ok)):
+                    return RelaySettlement(job, None)
+                return None
+
+            updated_park = None
+            if p is not None:
+                fields: dict[str, Any] = {}
+                if ok:
+                    final = p.outcome or models.DONE
+                    fields["woken_at"] = now
+                    if final in {models.DONE, models.FAILED, models.EXPIRED, models.CANCELLED}:
+                        fields["finalized_at"] = now
+                else:
+                    final = models.WAKE_FAILED
+                    err = report.get("error") if isinstance(report, dict) else report
+                    fields["last_error"] = (f"relay could not resume the agent: {err}" if owner is not None
+                                            else str(err))[:1000]
+                if self.transition(p.id, models.WAKING, final, expected_attempt=job["payload"].get("wake_attempt"),
+                                   **fields):
+                    updated_park = self.get(p.id)
+            applied = int(updated_park is not None) if owner is not None else None
+            self._execute("UPDATE relay_jobs SET done_at = ?, ok = ?, report = ?, report_park_updated = ? WHERE id = ?",
+                          [now, int(ok), encoded, applied, job_id])
+            if job["kind"] == "notify":
+                state, detail = _relay_notification_result(ok, timed_out=timeout_s is not None)
+                self._execute("UPDATE notify_log SET state = ?, ok = ?, detail = ? "
+                              "WHERE relay_job_id = ? AND parked_id = ? AND state = 'queued'",
+                              [state, int(ok), detail, job_id, job["parked_id"]])
+            job.update(done_at=now, ok=int(ok), report=report, report_park_updated=applied)
+            return RelaySettlement(job, updated_park)
 
     def touch_relay(self, tenant: str, user_id: str, machine: str, now: float, *, token_id: str | None = None) -> None:
         with self.transaction() if token_id else nullcontext():
@@ -705,8 +902,7 @@ class Store:
 
 
 class PostgresStore(Store):
-    """Same API on Postgres (psycopg 3). For hosted deployments with several instances or
-    managed backups. Install with `pip install 'taskparking[postgres]'`."""
+    """Same API on Postgres (psycopg 3). Install with `pip install 'taskparking[postgres]'`."""
 
     backend = "postgres"
     REAL = "DOUBLE PRECISION"

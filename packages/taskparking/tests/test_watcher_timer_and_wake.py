@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.types import CallToolResult
 
 from taskparking import models
 from taskparking.wakers.command import CommandWaker
@@ -158,7 +159,9 @@ async def test_cancel_claims_park_before_waiting_on_upstream(make_daemon, handof
 async def test_temporary_upstream_connection_failure_is_retried(make_daemon, clock, handoff, monkeypatch):
     client = SimpleNamespace(
         __aenter__=AsyncMock(side_effect=[ConnectionRefusedError("listener restarting"), None]),
-        call_tool=AsyncMock(return_value=SimpleNamespace(data={"status": "done", "result": {"ready": True}})),
+        call_tool_mcp=AsyncMock(return_value=CallToolResult(
+            content=[], structuredContent={"status": "done", "result": {"ready": True}},
+        )),
     )
     monkeypatch.setattr("taskparking.upstream._make_client", lambda _: client)
     d = make_daemon(in_memory={"test": object()})

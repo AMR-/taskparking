@@ -49,7 +49,6 @@ def test_verify_rejects_tampering_staleness_and_missing_headers():
 def test_known_vector():
     """Fixed inputs, so a change to the scheme can't pass unnoticed: key = 32 zero bytes."""
     s = "whsec_" + "A" * 43 + "="
-    assert stdwebhooks.sign(s, "msg_x", 1700000000, b"{}") == stdwebhooks.sign(s, "msg_x", 1700000000, b"{}")
     import base64
     import hashlib
     import hmac
@@ -176,7 +175,11 @@ async def test_bad_signatures_are_refused(receiver_daemon, handoff, origin):
         out = await d.park(handoff, {"kind": "webhook"}, origin=origin)
         raw, h = _signed(stdwebhooks.new_secret(), {"type": "verification", "challenge": "x"})
         assert (await asyncio.to_thread(_post, out["webhook_url"], raw, h))[0] == 401
-        h = dict(h, **{"webhook-timestamp": str(int(time.time()) - 3600)})
+        timestamp = int(time.time()) - 3600
+        h = stdwebhooks.signed_headers(out["webhook_secret"], "msg_stale", raw, timestamp=timestamp)
+        assert stdwebhooks.verify(out["webhook_secret"], h, raw, now=timestamp) == {
+            "type": "verification", "challenge": "x",
+        }
         assert (await asyncio.to_thread(_post, out["webhook_url"], raw, h))[0] == 401
         assert d.store.get(out["parked_id"]).status == models.WAITING
         # unsigned still works by default (the URL's token is the capability)

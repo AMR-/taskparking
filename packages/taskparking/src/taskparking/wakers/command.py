@@ -23,13 +23,13 @@ DEFAULT_TEMPLATES: dict[str, str] = {
     # Claude Code: the headless session retrieves the stored outcome with
     # TaskParking's resume tool; it does not need to negotiate MCP Tasks itself.
     "claude": "claude --print --resume {session} {prompt}",
-    "claude_no_session": "claude --print --continue {prompt}",
+    "claude_no_session": "claude --print {prompt}",
     # Codex: `-C` belongs to `exec`, before the `resume` subcommand.
     "codex": "codex exec -C {cwd} resume {session} {prompt}",
-    "codex_no_session": "codex exec -C {cwd} resume --last {prompt}",
+    "codex_no_session": "codex exec -C {cwd} {prompt}",
     # OpenCode: `opencode run` is headless; `opencode --session ... --prompt ...` opens the TUI.
     "opencode": "opencode run --session {session} {prompt}",
-    "opencode_no_session": "opencode run --continue {prompt}",
+    "opencode_no_session": "opencode run {prompt}",
 }
 
 
@@ -65,6 +65,8 @@ class CommandWaker(Waker):
     async def fire(self, ctx: WakeContext) -> dict[str, Any] | PendingWake:
         p = ctx.parked
         template = self.pick_template(p.origin_agent, p.origin_session_id)
+        if not p.origin_session_id and (not p.cwd or not Path(p.cwd).is_absolute()):
+            raise RuntimeError("command waker: no session ID or absolute project directory (use notify, or pass session_id)")
         argv = render(
             template,
             session=p.origin_session_id or "",

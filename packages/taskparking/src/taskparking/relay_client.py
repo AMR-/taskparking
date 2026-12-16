@@ -38,6 +38,7 @@ log = logging.getLogger("taskparking.relay")
 _PARK_RE = re.compile(r"^P-[0-9a-f]{8}$")
 PROMPT_MAX = 20_000
 LOCAL_AGENTS = {"claude", "codex", "opencode"}
+REPORT_ATTEMPTS_ONCE = 6
 
 
 def allowed_prefixes(cfg: Config) -> list[Path]:
@@ -46,11 +47,15 @@ def allowed_prefixes(cfg: Config) -> list[Path]:
 
 
 def cwd_allowed(cwd: str, prefixes: list[Path]) -> bool:
+    return _allowed_cwd(cwd, prefixes) is not None
+
+
+def _allowed_cwd(cwd: str, prefixes: list[Path]) -> Path | None:
     try:
         real = Path(cwd).resolve(strict=True)
     except (OSError, RuntimeError):
-        return False
-    return any(real == p or p in real.parents for p in prefixes)
+        return None
+    return real if real.is_dir() and any(real == p or p in real.parents for p in prefixes) else None
 
 
 # events() -> async context manager yielding an async iterator of events (anything; each one means
@@ -101,12 +106,13 @@ class Relay:
         if origin.get("agent") not in LOCAL_AGENTS:
             return False, {"error": f"agent {origin.get('agent')!r} can't be resumed by a relay"}
         cwd = origin.get("cwd")
-        if not cwd or not cwd_allowed(cwd, self.prefixes):
+        workdir = _allowed_cwd(cwd, self.prefixes) if cwd else None
+        if workdir is None:
             return False, {"error": f"working directory {cwd!r} is not under [relay].allowed_cwd_prefixes "
                                     f"({', '.join(map(str, self.prefixes))})"}
         prompt = str(payload.get("prompt", ""))[:PROMPT_MAX]
         p = Parked(id=parked_id, created_at=0.0, handoff="", wait_kind="timer", origin_agent=origin["agent"],
-                   origin_session_id=origin.get("session_id"), cwd=cwd)
+                   origin_session_id=origin.get("session_id"), cwd=str(workdir))
         report = await self.command.fire(WakeContext(parked=p, outcome=str(payload.get("outcome", "done")),
                                                      prompt=prompt))
         if isinstance(report, PendingWake):
@@ -121,23 +127,41 @@ class Relay:
         """A continuous relay keeps claiming even while a resume command is still running."""
         wait = self.cfg.relay.poll_wait_seconds if wait_s is None else wait_s
         jobs = await self.client.relay_jobs(self.machine, wait)
-        tasks = [asyncio.create_task(self._run_and_report(job)) for job in jobs]
+        tasks = [asyncio.create_task(self._run_and_report(job, background=background)) for job in jobs]
         if background:
             for task in tasks:
                 self._running.add(task)
                 task.add_done_callback(self._running.discard)
         else:
-            await asyncio.gather(*tasks)
+            for result in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
         return len(jobs)
 
-    async def _run_and_report(self, job: dict[str, Any]) -> None:
+    async def _run_and_report(self, job: dict[str, Any], *, background: bool = False) -> None:
         ok, report = await self.run_job(job)
         log.info("job %s (%s, park %s): %s", job.get("id"), job.get("kind"), job.get("parked_id"),
                  "ok" if ok else report.get("error"))
-        try:
-            await self.client.relay_done(str(job["id"]), ok, report)
-        except RemoteError as e:
-            log.warning("could not report job %s: %s (the hosted side will time it out)", job.get("id"), e)
+        # Keep retrying this same acknowledgement. In particular a lost HTTP
+        # response may mean the server already committed it.
+        delay, attempts = 1.0, 0
+        while True:
+            attempts += 1
+            try:
+                await self.client.relay_done(str(job["id"]), ok, report)
+                return
+            except RemoteError as e:
+                status = e.status
+                retryable = (status is None or status in (408, 425, 429)
+                             or 200 <= status < 300 or 500 <= status < 600)
+                if not retryable or (not background and attempts >= REPORT_ATTEMPTS_ONCE):
+                    log.warning("could not acknowledge relay job %s: %s", job["id"], e)
+                    if not background:
+                        raise
+                    return
+                log.warning("acknowledging relay job %s failed: %s (retry in %.0fs)", job["id"], e, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60.0)
 
     # -- the event stream ----------------------------------------------------------------
 

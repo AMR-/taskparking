@@ -79,14 +79,17 @@ async def test_blocked_auth_notifies_once_and_stops_polling(make_daemon, fake_wa
 
 async def test_idle_upstream_is_reaped_after_last_park(make_daemon, handoff, origin):
     d = make_daemon(in_memory={"hello": make_hello(delay=0.05)})
-    t = await d.upstream.call_tool("hello", "start_ask_expert", {"question": "q"})
-    assert "hello" in d.upstream._conns
+    route = d.upstream.bind("hello", cwd=origin["cwd"])
+    t = await d.upstream.call_tool(route, "start_ask_expert", {"question": "q"})
     out = await d.park(handoff, {"kind": "ticket", "server": "hello", "tool": "check_ticket",
                                  "args": {"ticket_id": t["ticket_id"]}, "poll_interval_s": 0.01}, origin=origin)
+    assert d.upstream._conns[route.binding]
+    assert d.store.get(out["parked_id"]).upstream_binding == route.binding
+    assert await d.upstream.reap_idle() == []
     await asyncio.sleep(0.1)
     d.clock.advance(1)
     assert await d.tick() == 1
     assert d.store.get(out["parked_id"]).status == models.DONE
     # idle_seconds is 0 in the test config; with no active parks the connection is closed on the next tick
     await d.tick()
-    assert "hello" not in d.upstream._conns
+    assert route.binding not in d.upstream._conns

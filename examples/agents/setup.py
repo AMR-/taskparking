@@ -65,8 +65,13 @@ def instructions(agent: str, delay_url: str, style: str = "instructions") -> str
 This project exists to exercise TaskParking. Its MCP servers:
 
 - `taskparking`: park slow work and get resumed later (tools: park, resume, wait, answer, list_parked, ...)
-- `delay-server` ({delay_url}): takes exactly as long as asked. Use `start_delay` for anything over a minute.
+- `delay-server` ({delay_url}): returns a payload after a requested delay. Use `start_delay` for anything over a minute.
 - `hello-long-running-task-agent`: a simulated coworker who answers questions after a delay (`start_ask_expert`).
+
+The synthetic daily weather and MCP Tasks experiment walkthroughs need two
+additional manual MCP registrations: `oracle` (`examples/oracle/server.py`)
+and `slow-experiment` (`examples/slow_experiment/server.py`). See
+`docs/USAGE.md` in the TaskParking checkout for registration commands.
 
 Scenario prompts live in {REPO / 'examples' / 'agent_guide' / 'scenarios'}.
 Write any files a scenario asks for into this directory.
@@ -139,11 +144,13 @@ def opencode_major() -> int:
     if not shutil.which("opencode"):
         return 1
     try:
-        v = subprocess.run(["opencode", "--version"], capture_output=True, text=True, timeout=10).stdout
-        m = re.search(r"(\d+)\.", v)
-        return int(m.group(1)) if m else 1
-    except Exception:  # noqa: BLE001
+        v = subprocess.run(
+            ["opencode", "--version"], capture_output=True, text=True, timeout=10, check=True
+        ).stdout
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return 1
+    m = re.search(r"(\d+)\.", v)
+    return int(m.group(1)) if m else 1
 
 
 def write_opencode(d: Path, delay_url: str, force: bool, major: int, style: str = "instructions") -> list[str]:

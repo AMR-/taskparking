@@ -16,8 +16,9 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from taskparking.models import DEFAULT_NOTIFY_ON
+from taskparking.models import DEFAULT_NOTIFY_ON, NOTIFY_EVENTS
 
 # ${NAME} (TaskParking, Claude Code) and {env:NAME} (OpenCode)
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -29,6 +30,10 @@ def home() -> Path:
 
 def config_path() -> Path:
     return Path(os.environ.get("TASKPARKING_CONFIG", home() / "config.toml")).expanduser()
+
+
+class ConfigError(ValueError):
+    """A configuration value has the wrong type or shape."""
 
 
 class MissingSecret(RuntimeError):
@@ -61,6 +66,44 @@ def expand_env(value: Any, env: dict[str, str] | None = None) -> Any:
     return value
 
 
+def _table(value: Any, key: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key} must be a table")
+    return value
+
+
+def _string(value: Any, key: str, *, nonblank: bool = False) -> str:
+    if not isinstance(value, str) or (nonblank and not value.strip()):
+        raise ConfigError(f"{key} must be a {'non-empty ' if nonblank else ''}string")
+    return value
+
+
+def _string_list(value: Any, key: str, *, nonblank: bool = False) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{key} must be an array of strings")
+    return [_string(item, f"{key}[{i}]", nonblank=nonblank) for i, item in enumerate(value)]
+
+
+def _string_map(value: Any, key: str) -> dict[str, str]:
+    if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        raise ConfigError(f"{key} must be a table of string values")
+    return dict(value)
+
+
+def _http_url(value: Any, key: str) -> str:
+    url = _string(value, key, nonblank=True)
+    if _VAR.search(url):
+        return url  # The template can supply any part of the URL, including its scheme and host.
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # Accessing the port also checks its syntax and range.
+    except ValueError:
+        raise ConfigError(f"{key} must be an absolute HTTP(S) URL") from None
+    if parts.scheme not in {"http", "https"} or not parts.hostname or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ConfigError(f"{key} must be an absolute HTTP(S) URL")
+    return url
+
+
 @dataclass
 class UpstreamSpec:
     """How to reach one upstream MCP server. Secrets stay as ${VAR} references
@@ -80,39 +123,28 @@ class UpstreamSpec:
     def is_http(self) -> bool:
         return bool(self.url)
 
-    def redacted(self) -> dict[str, Any]:
-        """Safe to log / show to the model: no query strings, no values after key-like flags."""
-        url = self.url
-        if url:
-            url = url.split("?", 1)[0].split("#", 1)[0]
-        args: list[str] = []
-        hide_next = False
-        for a in self.args:
-            if hide_next:
-                args.append("<redacted>")
-                hide_next = False
-                continue
-            low = a.lower()
-            if re.match(r"^--?[a-z0-9_-]*(token|key|secret|password|passwd|auth)[a-z0-9_-]*=", low):
-                args.append(a.split("=", 1)[0] + "=<redacted>")
-            elif re.match(r"^--?[a-z0-9_-]*(token|key|secret|password|passwd|auth)[a-z0-9_-]*$", low):
-                args.append(a)
-                hide_next = True
-            elif re.fullmatch(r"(sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}", a):
-                args.append("<redacted>")
-            else:
-                args.append(a)
-        return {
-            "name": self.name,
-            "kind": "http" if self.is_http else "stdio",
-            "url": url,
-            "command": self.command,
-            "args": args,
-            "env_keys": sorted(self.env),
-            "header_keys": sorted(self.headers),
-            "spawn": self.spawn,
-            "source": self.source,
-        }
+    @classmethod
+    def from_config(cls, name: str, value: Any, *, source: str, key: str) -> UpstreamSpec:
+        """Validate one normalized entry without expanding or exposing its settings."""
+        spec = _table(value, key)
+        url = _http_url(spec["url"], f"{key}.url") if spec.get("url") is not None else None
+        command = _string(spec["command"], f"{key}.command", nonblank=True) if spec.get("command") is not None else None
+        if url is None and command is None:
+            raise ConfigError(f"{key} needs a url or command")
+        cwd = _string(spec["cwd"], f"{key}.cwd") if spec.get("cwd") is not None else None
+        spawn = _string(spec.get("spawn", "auto"), f"{key}.spawn")
+        if spawn not in {"auto", "never"}:
+            raise ConfigError(f"{key}.spawn must be auto or never")
+        return cls(
+            name=name, url=url, command=command, cwd=cwd, spawn=spawn, source=source,
+            args=_string_list(spec.get("args", []), f"{key}.args"),
+            env=_string_map(spec.get("env", {}), f"{key}.env"),
+            headers=_string_map(spec.get("headers", {}), f"{key}.headers"),
+        )
+
+    def redacted(self) -> dict[str, str]:
+        """Only routing metadata is safe to show a model, regardless of credential format."""
+        return {"name": self.name, "kind": "http" if self.is_http else "stdio", "source": self.source}
 
 
 @dataclass
@@ -162,6 +194,36 @@ class NotifyConfig:
     on: list[str] = field(default_factory=lambda: list(DEFAULT_NOTIFY_ON))
     routes: dict[str, dict[str, Any]] = field(default_factory=dict)
     webhook_secret: str | None = None
+
+
+def _load_notify(raw: Any) -> NotifyConfig:
+    base = "[notify]"
+    notify = _table(raw, base)
+    cfg = _dc(NotifyConfig, notify)
+    for field_name in ("contacts_file", "webhook_secret"):
+        if field_name in notify:
+            _string(notify[field_name], f"{base}.{field_name}")
+    cfg.default = _string_list(cfg.default, f"{base}.default", nonblank=True)
+    cfg.on = [event.lower() for event in _string_list(cfg.on, f"{base}.on")]
+    for i, event in enumerate(cfg.on):
+        if event not in NOTIFY_EVENTS:
+            raise ConfigError(f"{base}.on[{i}] must be one of {', '.join(sorted(NOTIFY_EVENTS))}")
+    for method, value in _table(cfg.routes, f"{base}.routes").items():
+        key = f"[notify.routes.{method}]"
+        route = _table(value, key)
+        if ("mcp" in route) == ("webhook" in route):
+            raise ConfigError(f"{key} needs exactly one of mcp or webhook")
+        if "secret" in route:
+            _string(route["secret"], f"{key}.secret")
+        if "webhook" in route:
+            _http_url(route["webhook"], f"{key}.webhook")
+        else:
+            mcp = _table(route["mcp"], f"{key}.mcp")
+            for field_name in ("server", "tool"):
+                _string(mcp.get(field_name), f"{key}.mcp.{field_name}", nonblank=True)
+            if "args" in mcp:
+                _table(mcp["args"], f"{key}.mcp.args")
+    return cfg
 
 
 @dataclass
@@ -374,11 +436,7 @@ def load_config(path: Path | None = None) -> Config:
             retry_backoff_s=float(w.get("retry_backoff_s", 2.0)),
         )
     if "notify" in raw:
-        n = dict(raw["notify"])
-        cfg.notify = _dc(NotifyConfig, n)
-        cfg.notify.default = list(n.get("default", ["me"]))
-        cfg.notify.on = [str(e).lower() for e in n.get("on", DEFAULT_NOTIFY_ON)]
-        cfg.notify.routes = {str(k): dict(v) for k, v in (n.get("routes") or {}).items()}
+        cfg.notify = _load_notify(raw["notify"])
     if "store" in raw:
         cfg.store = _dc(StoreConfig, raw["store"])
     if "hosted" in raw:
@@ -391,16 +449,6 @@ def load_config(path: Path | None = None) -> Config:
         cfg.relay = _dc(RelayConfig, raw["relay"])
     for name, spec in (raw.get("targets") or {}).items():
         cfg.targets[str(name)] = dict(spec)
-    for name, spec in raw.get("upstreams", {}).items():
-        cfg.upstreams[name] = UpstreamSpec(
-            name=name,
-            url=spec.get("url"),
-            headers=dict(spec.get("headers", {})),
-            command=spec.get("command"),
-            args=list(spec.get("args", [])),
-            env=dict(spec.get("env", {})),
-            cwd=spec.get("cwd"),
-            spawn=spec.get("spawn", "auto"),
-            source="config",
-        )
+    for name, spec in _table(raw.get("upstreams", {}), "[upstreams]").items():
+        cfg.upstreams[name] = UpstreamSpec.from_config(name, spec, source="config", key=f"[upstreams.{name}]")
     return cfg

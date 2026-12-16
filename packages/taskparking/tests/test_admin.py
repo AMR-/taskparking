@@ -5,10 +5,13 @@ import json
 import logging
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 
+import pytest
 from cryptography.fernet import Fernet
 
 from taskparking import models, stored_targets
+from taskparking.config import UpstreamSpec
 from taskparking.hosted import HostedServer
 from taskparking.identity import _hash
 from taskparking.models import Parked
@@ -74,6 +77,8 @@ async def test_admin_account_lifecycle(make_daemon, cfg, clock, monkeypatch, cap
         return 202
 
     monkeypatch.setattr(stored_targets, "post_public_https", post)
+    cfg.hosted.ticket_upstreams = ["event"]
+    cfg.upstreams["event"] = UpstreamSpec("event", url="https://event.example.invalid/mcp")
     srv = server(make_daemon, cfg, mcp=True)
     store = srv.daemon.store
     await srv.start()
@@ -142,8 +147,8 @@ async def test_admin_account_lifecycle(make_daemon, cfg, clock, monkeypatch, cap
             assert secret not in repr(export) and secret not in caplog.text
         seen = []
 
-        async def upstream_client(name):
-            assert name == "event"
+        async def upstream_client(route):
+            assert route.name == "event" and route.scope == "hosted"
             return object()
 
         async def unsubscribe(_client, name, args, url):
@@ -208,25 +213,67 @@ async def test_managed_destinations_work_for_parks_and_are_user_scoped(make_daem
         await srv.stop()
 
 
-async def test_suspended_oidc_user_is_forbidden_on_mcp(make_daemon, cfg, monkeypatch):
-    from fastmcp.server.auth.auth import AccessToken, TokenVerifier
+async def test_combined_auth_and_oidc_account_lifecycle(make_daemon, cfg, handoff):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from fastmcp.server.auth.providers.jwt import RSAKeyPair
 
-    from taskparking import hosted_auth
-
-    class TestOIDC(TokenVerifier):
-        async def verify_token(self, token: str):
-            if token == "oidc-test":
-                return AccessToken(token=token, client_id="test", scopes=[],
-                                   claims={"tid": "company", "oid": "alex"})
-            return None
-
-    monkeypatch.setattr(hosted_auth, "make_oidc_provider", lambda _: TestOIDC())
+    issuer = "http://127.0.0.1:19099"
+    key = RSAKeyPair.generate()
     srv = server(make_daemon, cfg, mcp=True)
-    cfg.hosted.auth = "oidc"
-    srv.daemon.store.create_user("company", "alex", None, srv.daemon.clock.now())
-    srv.daemon.store.update_user("company", "alex", status="suspended")
+    cfg.hosted.auth = "  ToKeNs\t+ OIDC  "
+    cfg.hosted.public_url = "https://tp.example.com"
+    cfg.hosted.allowed_tenants = ["company"]
+    cfg.hosted.oidc = {"provider": "remote", "issuer": issuer, "audience": "taskparking",
+                       "public_key": key.public_key, "required_scopes": ["park"]}
+    claims = {"tid": "company", "oid": "alex", "preferred_username": "alex@example.org",
+              "tp_tenant": "unused", "tp_user": "unused"}
+    oidc = key.create_token(issuer=issuer, audience="taskparking", scopes=["park"], additional_claims=claims)
+    no_scope = key.create_token(issuer=issuer, audience="taskparking", additional_claims=claims)
+    base = "/admin/users/company/alex"
     await srv.start()
     try:
-        assert await request(srv, "POST", "/mcp", {}, "oidc-test") == (403, {"error": "user is suspended"})
+        # Connect over the loopback backend; its OAuth metadata advertises the configured origin.
+        srv_url = f"http://127.0.0.1:{srv.port}"
+
+        async def local_request(method, path, body=None, token=KEY):
+            return await request(SimpleNamespace(base_url=srv_url), method, path, body, token)
+
+        assert await local_request("GET", base) == (404, {"error": "user not found"})
+        assert (await local_request("POST", "/mcp", {}, no_scope))[0] == 401
+        assert await local_request("GET", base) == (404, {"error": "user not found"})
+        assert await local_request("POST", "/api/rpc", {"method": "whoami"}, oidc) == (
+            401, {"ok": False, "error": "missing or invalid API token"})
+
+        code, metadata = await local_request("GET", "/.well-known/oauth-protected-resource/mcp", token=None)
+        assert code == 200 and metadata["authorization_servers"] == [issuer + "/"]
+        async with Client(srv_url + "/mcp", auth=oidc) as user:
+            who = (await user.call_tool("parking_status", {})).data["you"]
+            assert (who["tenant"], who["user"], who["source"]) == ("company", "alex", "oidc")
+            args = {"handoff": handoff, "wait_on": {"kind": "webhook"}}
+            with pytest.raises(ToolError, match=r"wait_on.poll_interval_s must be a finite number"):
+                await user.call_tool("park", {**args, "wait_on": {"kind": "webhook", "poll_interval_s": "Infinity"}})
+            pid = (await user.call_tool("park", args)).data["parked_id"]
+        status, export = await local_request("GET", base + "/export")
+        assert status == 200 and export["tokens"] == []
+        assert export["user"]["email"] == "alex@example.org"
+        assert [p["parked_id"] for p in export["parks"]] == [pid]
+
+        code, credential = await local_request("POST", base + "/tokens")
+        assert code == 201
+        token = credential["token"]
+        async with Client(srv_url + "/mcp", auth=token) as user:
+            who = (await user.call_tool("parking_status", {})).data["you"]
+            assert (who["tenant"], who["user"], who["source"]) == ("company", "alex", "token")
+        assert (await local_request("PATCH", base, {"status": "suspended"}))[0] == 200
+        for credential in (oidc, token):
+            assert await local_request("POST", "/mcp", {}, credential) == (403, {"error": "user is suspended"})
+        assert (await local_request("DELETE", base))[0] == 200
+        assert srv.daemon.store.get(pid) is None
+        assert await local_request("GET", base) == (404, {"error": "user not found"})
+        assert (await local_request("POST", "/mcp", {}, token))[0] == 401
+        async with Client(srv_url + "/mcp", auth=oidc) as fresh_user:
+            assert (await fresh_user.call_tool("parking_status", {})).data["you"]["source"] == "oidc"
+        assert (await local_request("GET", base))[1]["counts"] == {"parks": 0, "open_parks": 0}
     finally:
         await srv.stop()

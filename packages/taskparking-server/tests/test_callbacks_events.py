@@ -13,10 +13,12 @@ import json
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 from taskparking_server import LOCAL_DEV, CallbackPolicy, CallbackRejected, TicketStore, read_ticket_finished
+from taskparking_server import callbacks
 from taskparking_server.callbacks import check_callback, send_ticket_callback, ticket_finished_event
 
 
@@ -45,6 +47,15 @@ def test_finish_order_and_reader():
     assert s.finish(a.id, "done") is False and s.get(a.id).finished_seq == 1  # finishes once
     with pytest.raises(ValueError):
         s.finished_after(a.id, "not-a-cursor", 1)
+
+
+def test_scoped_events_requires_visibility_lookup():
+    from fastmcp_events import EventsExtension
+
+    from taskparking_server import add_ticket_events
+
+    with pytest.raises(ValueError, match="visibility lookup"):
+        add_ticket_events(EventsExtension(), TicketStore(), scoped=True)
 
 
 def test_on_finish_hook_and_store_migration(tmp_path):
@@ -153,6 +164,64 @@ async def test_unsigned_callback_and_no_retry_on_410():
         stub.close()
 
 
+async def test_redirect_is_not_followed_or_retried():
+    stub = _Stub([302, 200])
+    try:
+        out = await send_ticket_callback(stub.url, None, {"status": "done", "ticket_id": "T-2"}, 1.0, FAST)
+        assert out == {"delivered": False, "status": 302, "attempts": 1, "error": "receiver answered 302; not retried"}
+        assert len(stub.got) == 1
+    finally:
+        stub.close()
+
+
+@pytest.mark.parametrize(("url", "secret"), [
+    ("https://example.com:65536/hook", None),
+    ("https://[::1/hook", None),
+    ("https://example.com:/hook", None),
+    ("https://example.com/hook", "whsec_α"),
+])
+async def test_invalid_callback_inputs_fail_before_sending(url, secret):
+    with pytest.raises(CallbackRejected):
+        check_callback(url, secret, CallbackPolicy())
+    out = await send_ticket_callback(url, secret, {"status": "done", "ticket_id": "T-1"}, 1)
+    assert out["delivered"] is False and out["status"] is None and out["attempts"] == 0
+
+
+async def test_callback_timeout_retains_capacity_slot_for_busy_dns(monkeypatch):
+    dns_started = threading.Event()
+    release_dns = threading.Event()
+    connected = threading.Event()
+    slots = threading.BoundedSemaphore(1)
+
+    def resolve(*_args, **_kwargs):
+        dns_started.set()
+        assert release_dns.wait(2)
+        return "127.0.0.1"
+
+    def unexpected_connect(*_args, **_kwargs):
+        connected.set()
+        raise AssertionError("an expired DNS worker started a connection")
+
+    monkeypatch.setattr(callbacks, "_resolve", resolve)
+    monkeypatch.setattr(callbacks, "socket", SimpleNamespace(
+        socket=unexpected_connect, AF_INET=0, AF_INET6=1, SOCK_STREAM=2,
+    ))
+    policy = CallbackPolicy(timeout_s=0.1, retry_delays=(0,))
+    try:
+        first = await asyncio.wait_for(
+            send_ticket_callback("https://example.com", None, {"ticket_id": "T-1"}, 1, policy, _attempts=slots), 1
+        )
+        assert dns_started.is_set() and first["error"] == "callback connection failed (TimeoutError)"
+        second = await send_ticket_callback("https://example.com", None, {"ticket_id": "T-2"}, 1, policy, _attempts=slots)
+        assert second["delivered"] is False and "at capacity" in second["error"]
+    finally:
+        release_dns.set()
+        released = await asyncio.to_thread(slots.acquire, True, 2)
+        if released:
+            slots.release()
+        assert released and not connected.is_set()
+
+
 async def test_strict_policy_refuses_local_receiver():
     stub = _Stub([200])
     try:
@@ -194,6 +263,33 @@ async def test_parkable_sends_callback_on_finish(tmp_path):
         headers, body = stub.got[0]
         assert _verify(secret, headers, body)
         assert json.loads(body)["data"] == {"status": "done", "ticket_id": tid, "tool": "work", "result": {"n": 3}}
+    finally:
+        stub.close()
+
+
+async def test_lifespan_tracks_worker_finish_and_clears_callback_credentials(tmp_path):
+    from fastmcp import Client, FastMCP
+
+    from taskparking_server import Parkable
+
+    stub = _Stub([200])
+    try:
+        mcp = FastMCP("worker-callback")
+        pk = Parkable(mcp, tmp_path / "tc.sqlite", callbacks=FAST, tasks=False, events=False)
+        secret = _secret()
+        ticket = pk.store.create("work", {}, callback_url=stub.url, callback_secret=secret)
+        assert stub.url not in repr(ticket) and secret not in repr(ticket)
+        async with Client(mcp):
+            assert await asyncio.to_thread(pk.store.finish, ticket.id, "failed", error="work failed")
+            await pk.drain_callbacks(timeout=2)
+        assert len(stub.got) == 1
+        headers, body = stub.got[0]
+        assert _verify(secret, headers, body)
+        assert json.loads(body)["data"] == {
+            "status": "failed", "error": "work failed", "ticket_id": ticket.id, "tool": "work",
+        }
+        stored = pk.store.get(ticket.id)
+        assert stored.callback_url is None and stored.callback_secret is None
     finally:
         stub.close()
 

@@ -100,8 +100,9 @@ Rules:
 2. **Unknown ticket ids return `status: "failed"`** with an `error`
    (preferred), or an MCP tool error. Never `pending`: a client would poll
    a ticket that doesn't exist until it expires.
-3. **Checking is read-only and idempotent.** Calling it any number of
-   times, from any number of clients, changes nothing.
+3. **Checking never starts a new ticket.** It may reconcile an abandoned
+   pending ticket or reattach to its work. A check must not repeat live
+   work or change a terminal result.
 4. **Terminal states are final.** Once `done` or `failed`, a ticket stays
    that way with the same result, for at least 7 days (TaskParking's
    default park lifetime).
@@ -114,19 +115,39 @@ Rules:
 
 ### Ticket ownership and visibility
 
-A ticket id is effectively a capability: anyone holding it can read the
-result. Generate ids that can't be guessed. If your server has users,
-check that the caller may see the ticket. For servers used in hosted chat
-products, also offer a way to find tickets **without** the id (for example
-"my pending requests" for the signed-in user), because a user who comes
-back in a new conversation won't have it.
+Generate opaque IDs with at least 128 random bits. On a shared server an
+ID is not authorization: bind it to a verified caller when created and
+require that owner for check, cancel and every Events read. Respond to
+other callers as you would for an unknown ticket. For hosted chat products,
+consider a separate owner-scoped way to find tickets without the ID.
+
+For `Parkable` on a shared server, configure both FastMCP authentication
+and `ticket_principal=resolve_owner`. This callable receives a verified
+FastMCP `AccessToken` and returns a stable, provider-namespaced owner key
+(or `None` to deny). Choose the key according to your provider; don't use
+the bearer token, a caller-supplied argument, or an OAuth client ID that
+multiple people share. Use the same owner mapping for every replica and
+make sure TaskParking checks with the same principal that started the
+ticket. Authenticated requests without a resolver cannot access tickets.
+Legacy rows without a principal stay local-only and aren't assigned to the
+first authenticated caller who checks them.
+
+An unauthenticated `Parkable` without a resolver is for a trusted local
+server. Every client of that server shares the local namespace; don't put
+it behind a public proxy. Generated start tools check the source tool's
+access and visibility on the FastMCP server where `Parkable` registers them.
+If you mount the tools on another server or use route-specific middleware,
+apply corresponding policies to both MCP tool names there.
 
 ## Level 2: cancel
 
 `cancel_ticket(ticket_id)` asks the server to stop the work. It returns
-`{"cancelled": true}` if the ticket was pending and is now `failed` (with
-an `error` saying it was cancelled), or `{"cancelled": false}` if it was
-already terminal or unknown. Cancel is idempotent.
+`{"cancelled": true}` when the worker observed cancellation and the ticket
+is now `failed` (with an `error` saying it was cancelled). `Parkable`
+returns `{"cancelled": false}` if the ticket is terminal, unknown or not
+supervised by the receiving worker. It may add `"cancellation_requested":
+true` while the local task is still stopping. Check again for the outcome;
+stopping the Python task doesn't guarantee cancellation of external jobs.
 
 ## Level 3: push completion
 
@@ -163,11 +184,22 @@ arguments. When the ticket becomes terminal, the server POSTs one
   receiver already has it or no longer wants it.
 - Push is in addition to the check tool, never instead of it.
 
+`Parkable` sends callbacks on a best-effort basis after committing a ticket
+as done or failed, including cancellation. The callback data is the
+persisted check response; delivery success is not part of that outcome.
+There is no durable delivery outbox; check the ticket if a callback is
+missed, including during server shutdown. Keep the
+database directory private to the server user: callback URLs and secrets are
+stored unencrypted while needed. Clearing delivery fields does not erase
+historical bytes from backups or SQLite sidecars.
+
 A TaskParking client creates a webhook park; its reply has
 `callback: {"callback_url": ..., "callback_secret": ...}` to pass straight
 to the start tool. The park then completes without polling. The receiver
-also answers the Events `verification` challenge, so a server may verify
-the URL before its first delivery.
+unwraps the check response for a plain webhook park; an Events park
+preserves the occurrence itself, whether it arrives by replay or by
+signed delivery. The receiver also answers the Events `verification`
+challenge, so a server may verify the URL before its first delivery.
 
 This is the Events webhook format registered a different way: through the
 start tool's arguments, over the caller's own signed-in connection, for one
@@ -183,6 +215,12 @@ it natively. Keep the ticket tools too: most hosts don't implement Tasks
 yet. If you offer both, a task and a ticket for the same work should
 report the same outcome.
 
+`Parkable` installs Tasks and Events by default. For either, pass a
+configured, unregistered extension instance to `tasks=` or `events=`,
+or pass `False` to skip installing it. Duplicate explicit registrations
+fail at setup. Both extension packages are dependencies even when a
+server disables their features.
+
 ## Continuation (v1.1, optional)
 
 A caller that has no TaskParking (and so nowhere to keep its own state)
@@ -191,8 +229,8 @@ optional `continuation` argument: any string up to 16 KB (often JSON or a
 short handoff note). The server:
 
 - stores it with the ticket, **verbatim**, and never interprets it;
-- returns it as `continuation` in every check-tool response for that
-  ticket and in the Level 3 callback body;
+- echoes it in the start reply, every check-tool response for that ticket
+  and the Level 3 callback body;
 - never shows another user's continuation (it's as private as the result).
 
 TaskParking itself doesn't need this (it keeps the handoff note in the
@@ -211,30 +249,44 @@ Servers that offer the MCP Events extension can also publish the
 ticket without polling the check tool:
 
 - Subscription arguments: `{"ticket_id": "<id>"}` (required). Return only
-  that ticket's event: a ticket id is a capability, so a subscription
-  without one must not see other tickets.
+  that ticket's event and apply the same ownership check as `check_ticket`.
 - One occurrence per ticket, when it becomes terminal: `eventId` is the
   ticket id, `data` is the check-tool response.
 - Offer poll at least; push and webhook as your server supports them.
-- Cursors are positions in the order tickets finish, so a client that
-  reconnects with its cursor doesn't miss the event. As with every Events
+- Cursors are positions in an event stream; treat them as opaque and reuse
+  them only for the same ticket. As with every Events
   subscription, a new one starts "from now": clients subscribe, then check
   the ticket once in case it finished first.
 
-`taskparking-server` registers it automatically (with fastmcp-events
-installed). A server with its own database implements `FinishedTickets`
+`taskparking-server` registers it automatically unless Events are disabled.
+With FastMCP 4.2.7 the reader runs as the caller for poll and push, and as
+the registered subscriber for webhook delivery. Owner resolution should
+use verified claims, not the bearer string (which isn't available to the
+webhook worker). A server with its own database implements `FinishedTickets`
 (two methods: the current position, and "this ticket's finish after this
 cursor") and calls `add_ticket_events(events_extension, your_store)`.
+That standalone helper is local-only without a visibility lookup; a shared
+server must supply one and enable scoped reads.
 
 ## Operational rules
 
 - **No interaction when `TASKPARKING_WATCHER=1`.** When TaskParking's
   daemon starts your server (stdio), it sets this variable. Nobody is
   watching: never open a browser or prompt. If credentials are missing,
-  fail fast with an authentication error; the park goes to
-  `blocked_auth` and a human is notified.
-- **Remote (HTTP) servers are preferred** for anything shared. Then
-  there's one instance and no question of which process holds a ticket.
+  fail fast with an authentication error. `require_noninteractive()` raises
+  `NonInteractiveError`; inside a `Parkable` background operation this
+  becomes a terminal failed ticket, not an interactive prompt.
+- **Recover safely.** `Parkable` takes over an abandoned ticket only if its
+  observed worker and heartbeat still match. A recovery hook receives the
+  new lease and must finish under it or hand off one unstarted coroutine via
+  `run_in_background(ticket, coro)` before returning. Automatic
+  `rerun_on_restart=True` is opt-in and limited to snapshots whose bound
+  arguments are JSON values: null, booleans, strings, numbers (finite),
+  lists and objects with string keys. Older or typed snapshots, such as
+  `datetime` or tuple arguments, need a recovery hook. Keep the tool's
+  signature and input contract compatible with its stored snapshots.
+  Use reattachment or idempotent work: a lease fences the local result,
+  not an external side effect from an unreachable worker.
 - **Start tools must be fast.** Do the slow part after returning the
   ticket.
 - **Results are data.** Clients show results to models labelled as

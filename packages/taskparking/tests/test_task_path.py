@@ -13,15 +13,20 @@ from fastmcp import FastMCP  # noqa: E402
 from fastmcp_tasks import TasksExtension  # noqa: E402
 
 from taskparking import models  # noqa: E402
+from taskparking.handoff import HandoffError  # noqa: E402
+from taskparking.identity import Identity  # noqa: E402
+from taskparking.upstream import UpstreamToolError  # noqa: E402
 
 
-def make_exp() -> FastMCP:
+def make_exp(calls: list[str] | None = None) -> FastMCP:
     mcp = FastMCP("exp")
     mcp.add_extension(TasksExtension())
 
     @mcp.tool(task=True)
     async def run_experiment(name: str, seconds: float = 1.0, fail: bool = False) -> dict:
         """Run."""
+        if calls is not None:
+            calls.append(name)
         await asyncio.sleep(seconds)
         if fail:
             raise RuntimeError("detector saturated")
@@ -30,6 +35,10 @@ def make_exp() -> FastMCP:
     @mcp.tool
     async def quick(x: int) -> int:
         """Not a task."""
+        if calls is not None:
+            calls.append("quick")
+        if x < 0:
+            raise ValueError("task not supported for negative values")
         return x * 2
 
     return mcp
@@ -41,10 +50,32 @@ async def test_call_returns_inline_when_fast(make_daemon, origin):
     assert r["parked"] is False and r["result"]["value"] == 0.42
 
 
-async def test_call_non_task_tool_falls_through(make_daemon, origin):
-    d = make_daemon(in_memory={"exp": make_exp()})
-    r = await d.call("exp", "quick", {"x": 21}, origin=origin, inline_wait_s=1)
-    assert r["parked"] is False and r["result"] == 42
+@pytest.mark.parametrize("as_object", [False, True], ids=["scalar", "result-object"])
+async def test_call_inline_tool_is_submitted_once(make_daemon, origin, as_object):
+    calls: list[str] = []
+    server = make_exp(calls)
+
+    @server.tool
+    async def result_object() -> dict:
+        calls.append("result_object")
+        return {"result": 42}
+
+    tool, args, expected = ("result_object", {}, {"result": 42}) if as_object else ("quick", {"x": 21}, 42)
+    d = make_daemon(in_memory={"exp": server})
+    try:
+        r = await d.call("exp", tool, args, origin=origin, inline_wait_s=1)
+        assert r == {"parked": False, "result": expected}
+        assert calls == [tool]
+    finally:
+        await d.upstream.close_all()
+
+
+async def test_call_inline_error_does_not_resubmit(make_daemon):
+    calls: list[str] = []
+    d = make_daemon(in_memory={"exp": make_exp(calls)})
+    with pytest.raises(UpstreamToolError, match="task not supported"):
+        await d.call("exp", "quick", {"x": -1})
+    assert calls == ["quick"]
 
 
 async def test_call_parks_then_completes(make_daemon, fake_waker, handoff, origin):
@@ -63,12 +94,72 @@ async def test_call_parks_then_completes(make_daemon, fake_waker, handoff, origi
     assert fake_waker.calls[0]["parked_id"] == pid
 
 
-async def test_call_requires_handoff_to_park(make_daemon, origin):
-    from taskparking.handoff import HandoffError
+@pytest.mark.parametrize("insert_fails", [False, True])
+async def test_call_can_attach_existing_task_without_resubmitting(make_daemon, handoff, origin, monkeypatch, insert_fails):
+    mcp = FastMCP("exp")
+    mcp.add_extension(TasksExtension())
+    release = asyncio.Event()
+    started = asyncio.Event()
+    calls = 0
 
-    d = make_daemon(in_memory={"exp": make_exp()})
-    with pytest.raises(HandoffError):
-        await d.call("exp", "run_experiment", {"name": "a", "seconds": 1.0}, origin=origin, inline_wait_s=0.1)
+    @mcp.tool(task=True)
+    async def run() -> str:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return "finished"
+
+    def fail_insert(park):
+        raise OSError("store unavailable")
+
+    d = make_daemon(in_memory={"exp": mcp})
+    try:
+        with monkeypatch.context() as patch:
+            if insert_fails:
+                patch.setattr(d.store, "insert", fail_insert)
+            response = await d.call("exp", "run", handoff=handoff if insert_fails else None,
+                                    origin=origin, inline_wait_s=0)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert response["parked"] is False and await d.list() == []
+        assert response["wait_on"]["kind"] == "task" and response["wait_on"]["server"] == "exp"
+        assert ("error" in response) is insert_fails
+        assert "do not call the upstream tool again" in response["next"]
+        parked = await d.park(handoff, response["wait_on"], origin=origin)
+        assert d.store.get(parked["parked_id"]).upstream_task_id == response["wait_on"]["task_id"]
+        release.set()
+        async with asyncio.timeout(5):
+            while (await d.resume(parked["parked_id"]))["status"] == models.WAITING:
+                d.clock.advance(10)
+                await d.tick()
+                await asyncio.sleep(0.01)
+        assert (await d.resume(parked["parked_id"]))["result"] == "finished"
+        assert calls == 1
+    finally:
+        release.set()
+        await d.upstream.close_all()
+
+
+async def test_call_validates_park_inputs_before_submission(make_daemon, handoff):
+    calls: list[str] = []
+    d = make_daemon(in_memory={"exp": make_exp(calls)})
+    with pytest.raises(HandoffError, match="empty"):
+        await d.call("exp", "quick", {"x": 1}, handoff=" ")
+    with pytest.raises(KeyError, match="unknown waker"):
+        await d.call("exp", "quick", {"x": 1}, handoff=handoff, waker="not-configured")
+    assert calls == []
+
+
+async def test_call_checks_hosted_quota_before_submission(make_daemon, handoff):
+    calls: list[str] = []
+    d = make_daemon(in_memory={"exp": make_exp(calls)})
+    d.cfg.hosted.ticket_upstreams = ["exp"]
+    d.cfg.hosted.max_open_parks_per_user = 1
+    caller = Identity("acme", "alice", source="oidc")
+    await d.park(handoff, {"kind": "timer", "in_seconds": 60}, identity=caller)
+    with pytest.raises(ValueError, match="limit of 1 unfinished parks"):
+        await d.call("exp", "quick", {"x": 1}, handoff=handoff, identity=caller)
+    assert calls == []
 
 
 async def test_failed_task_wakes_with_failed(make_daemon, fake_waker, handoff, origin):

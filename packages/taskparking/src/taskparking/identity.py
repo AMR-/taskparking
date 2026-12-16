@@ -77,9 +77,14 @@ def check_remote_tenant(tenant: str) -> str:
 
 def check_user(user: str) -> str:
     user = str(user).strip()
-    if not user or len(user) > USER_MAX or any(ord(c) < 32 for c in user):
+    if not _safe_claim(user, USER_MAX):
         raise IdentityError("invalid user id")
     return user
+
+
+def _safe_claim(value: Any, limit: int) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= limit
+            and not any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
 
 
 # -- API tokens --------------------------------------------------------------------
@@ -141,6 +146,20 @@ class StoredTokens:
     def revoke(self, token_id: str) -> bool:
         return self.store.revoke_api_token(token_id, self.now())
 
+    def oidc_account(self, ident: Identity, *, enroll: bool) -> Identity:
+        owner = ident.tenant, ident.user
+        account = self.store.get_user(*owner)
+        if account is None and enroll:
+            with self.store.transaction():
+                self.store.lock_owner(*owner)
+                self.store.create_user(*owner, ident.email, self.now())
+                account = self.store.get_user(*owner)
+        if account is None:
+            raise AccessDenied("user account is no longer active")
+        if account["status"] == "suspended":
+            raise AccessDenied("user is suspended")
+        return ident
+
     def verify(self, token: str | None, *, record_use: bool = True) -> Identity | None:
         if not token or not token.startswith(TOKEN_PREFIX):
             return None
@@ -180,26 +199,22 @@ def bearer(header_value: str | None) -> str | None:
 
 # -- sign-in claims ------------------------------------------------------------------
 
-# Claims our own token verifier puts on its AccessToken (see hosted_auth.py)
-TP_CLAIMS = ("tp_tenant", "tp_user", "tp_email", "tp_name")
-
-
 def identity_from_claims(claims: dict[str, Any], hosted: Any) -> Identity:
-    """Map an authenticated token's claims to an Identity.
-
-    API tokens carry tp_* claims. Identity-provider tokens are mapped with [hosted]
-    tenant_claim / user_claim / email_claim / name_claim (Entra defaults: tid, oid,
-    preferred_username, name)."""
-    claims = dict(claims or {})
-    if "tp_tenant" in claims and "tp_user" in claims:
-        return Identity(check_remote_tenant(claims["tp_tenant"]), check_user(claims["tp_user"]),
-                        email=claims.get("tp_email"), name=claims.get("tp_name"), source="token")
-    tenant = claims.get(hosted.tenant_claim) or hosted.default_tenant
-    user = claims.get(hosted.user_claim) or claims.get("sub")
-    if not user:
-        raise IdentityError(f"sign-in token has no {hosted.user_claim!r} or 'sub' claim")
+    """Map verified OIDC claims. API token identity comes exclusively from the token store."""
+    claims = claims or {}
+    tenant = claims.get(hosted.tenant_claim)
+    if tenant is None:
+        tenant = hosted.default_tenant
+    if not isinstance(tenant, str):
+        raise IdentityError("invalid tenant claim")
     tenant = check_remote_tenant(tenant)
     if hosted.allowed_tenants and tenant not in hosted.allowed_tenants:
         raise IdentityError(f"tenant {tenant!r} is not allowed on this TaskParking ([hosted].allowed_tenants)")
-    email = claims.get(hosted.email_claim) or claims.get("email") or claims.get("upn")
-    return Identity(tenant, check_user(user), email=email, name=claims.get(hosted.name_claim), source="oidc")
+    user = claims.get(hosted.user_claim)
+    if user is None:
+        user = claims.get("sub")
+    if not _safe_claim(user, USER_MAX):
+        raise IdentityError(f"sign-in token needs a valid {hosted.user_claim!r} or 'sub' claim")
+    email = next((v for k in (hosted.email_claim, "email", "upn") if _safe_claim(v := claims.get(k), 320)), None)
+    name = claims.get(hosted.name_claim)
+    return Identity(tenant, check_user(user), email=email, name=name if _safe_claim(name, 256) else None, source="oidc")

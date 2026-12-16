@@ -1,0 +1,111 @@
+name: Release checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.13.13"
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+      - run: uv lock --check
+      - run: uv sync --frozen
+      - run: uv run --no-sync pytest -q -ra --strict-config
+      - run: uv run --no-sync ruff check .
+      - name: Check smoke script syntax
+        run: for script in examples/smoke/*.sh; do bash -n "$script" || exit; done
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: taskparking_test
+          POSTGRES_USER: taskparking_test
+          POSTGRES_PASSWORD: taskparking_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U taskparking_test -d taskparking_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+      - run: uv sync --frozen --all-packages --all-extras
+      - name: Run both storage backends without skips
+        env:
+          TASKPARKING_TEST_PG_DSN: postgresql://taskparking_test:taskparking_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/taskparking_test
+          TASKPARKING_REQUIRE_TEST_PG: "1"
+        run: |
+          uv run --no-sync pytest -q -ra packages/taskparking/tests/test_store_backends.py \
+            --junitxml="$RUNNER_TEMP/backends.xml"
+          uv run --no-sync python - "$RUNNER_TEMP/backends.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if not any("[postgres]" in case.attrib["name"] for case in cases) or any(
+              case.find("skipped") is not None for case in cases
+          ):
+              raise SystemExit("Required PostgreSQL coverage was missing or skipped")
+          PY
+
+  distributions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+      - name: Build and verify distributed licenses
+        run: |
+          uv build --all-packages --out-dir "$RUNNER_TEMP/dist"
+          uv run --no-project --python 3.12 python - "$RUNNER_TEMP/dist" <<'PY'
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          license_text = Path("LICENSE").read_bytes()
+          for name in ("taskparking", "taskparking_server"):
+              wheel, = out.glob(f"{name}-*.whl")
+              sdist, = out.glob(f"{name}-*.tar.gz")
+              with zipfile.ZipFile(wheel) as archive:
+                  license_file, = (n for n in archive.namelist() if n.endswith(".dist-info/licenses/LICENSE"))
+                  assert archive.read(license_file) == license_text, wheel
+              with tarfile.open(sdist) as archive:
+                  license_file, = (n for n in archive.getnames() if n.split("/")[1:] == ["LICENSE"])
+                  assert archive.extractfile(license_file).read() == license_text, sdist
+          PY
+      - name: Install wheels outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          uv venv --python 3.12 wheel-env
+          uv pip install --python wheel-env/bin/python dist/taskparking_server-*.whl
+          wheel-env/bin/python -I -c 'from importlib.util import find_spec; from taskparking_server import Parkable; assert find_spec("taskparking") is None'
+          uv pip install --python wheel-env/bin/python dist/taskparking-*.whl
+          uv pip check --python wheel-env/bin/python
+          export TASKPARKING_HOME="$RUNNER_TEMP/wheel-state"
+          export TASKPARKING_CONFIG="$TASKPARKING_HOME/config.toml"
+          trap 'wheel-env/bin/taskparking stop || true' EXIT
+          wheel-env/bin/python -I "$GITHUB_WORKSPACE/examples/check_install.py" --no-notify

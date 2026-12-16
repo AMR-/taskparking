@@ -2,10 +2,15 @@
 the daemon finishes and wakes exactly once. Runs the real IPC server in-process."""
 
 import asyncio
+from unittest.mock import Mock
+
+import pytest
+from fastmcp import Client
 
 from taskparking import models
 from taskparking.daemon import Daemon
-from taskparking.ipc import IpcClient
+from taskparking.front import build_server
+from taskparking.ipc import IpcClient, IpcError, IpcServer
 from taskparking.store import Store
 
 
@@ -46,8 +51,6 @@ async def test_ipc_errors_are_surfaced(cfg, clock, registry, tmp_path):
     runner = asyncio.create_task(d.run())
     await asyncio.sleep(0.2)
     client = IpcClient(cfg.socket_path, cfg.port_file)
-    from taskparking.ipc import IpcError
-    import pytest
 
     with pytest.raises(IpcError, match="no park"):
         await client.call("resume", parked_id="P-nope")
@@ -56,3 +59,73 @@ async def test_ipc_errors_are_surfaced(cfg, clock, registry, tmp_path):
     await client.call("shutdown")
     await client.close()
     await asyncio.wait_for(runner, timeout=5)
+
+
+async def test_cancelled_ipc_call_discards_connection(cfg):
+    received = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handle(method, params):
+        if method == "slow":
+            received.set()
+            await release.wait()
+        return method
+
+    server = IpcServer(handle, cfg.socket_path, cfg.port_file)
+    await server.start()
+    client = IpcClient(cfg.socket_path, cfg.port_file)
+    pending = asyncio.create_task(client.call("slow"))
+    try:
+        await asyncio.wait_for(received.wait(), timeout=5)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        release.set()
+        assert await asyncio.wait_for(client.call("fast"), timeout=5) == "fast"
+    finally:
+        release.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await client.close()
+        await server.stop()
+
+
+async def test_ipc_rejects_mismatched_response_id(cfg):
+    client = IpcClient(cfg.socket_path, cfg.port_file)
+    reader = asyncio.StreamReader()
+    reader.feed_data(b'{"id": 0, "result": "wrong response"}\n')
+    writer = Mock(spec=asyncio.StreamWriter)
+    client._reader, client._writer = reader, writer
+
+    with pytest.raises(IpcError, match="mismatched response ID"):
+        await client.call("ping")
+    writer.close.assert_called_once()
+
+
+async def test_front_resume_does_not_wait_for_pending_wait(cfg):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handle(method, params):
+        if method == "wait":
+            started.set()
+            await release.wait()
+        return {"method": method}
+
+    server = IpcServer(handle, cfg.socket_path, cfg.port_file)
+    await server.start()
+    try:
+        async with Client(build_server(cfg)) as mcp:
+            waiting = asyncio.create_task(mcp.call_tool("wait", {"parked_id": "P-test"}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                result = await asyncio.wait_for(
+                    mcp.call_tool("resume", {"parked_id": "P-test"}), timeout=5
+                )
+                assert result.data == {"method": "resume"}
+                assert not waiting.done()
+            finally:
+                release.set()
+                await asyncio.gather(waiting, return_exceptions=True)
+    finally:
+        await server.stop()

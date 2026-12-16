@@ -19,6 +19,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
 from taskparking.stdwebhooks import new_message_id, signed_headers
 
@@ -103,8 +104,12 @@ async def main(url: str, token: str, other: str | None) -> None:
             other_status = data(await c.call_tool("parking_status", {}))
             if all(other_status["you"][key] == st["you"][key] for key in ("tenant", "user")):
                 raise SystemExit("FAIL: the isolation check needs a token for a different account.")
-            r = await c.call_tool("resume", {"parked_id": pid}, raise_on_error=False)
-            if not r.is_error:
+            try:
+                await c.call_tool("resume", {"parked_id": pid})
+            except ToolError as exc:
+                if f"no park {pid!r}" not in str(exc):
+                    raise SystemExit("FAIL: the isolation check returned an unexpected tool error.") from None
+            else:
                 raise SystemExit("FAIL: the second user could read the first user's park.")
             print("second user can't see it: OK")
     print("OK")

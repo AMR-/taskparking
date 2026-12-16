@@ -10,8 +10,8 @@ contribute changes. The automated suite does not require agent credentials.
 - **Testing a change?** Run the [automated suite](#running-the-tests),
   with PostgreSQL if you're working on hosted storage.
 - **Testing an agent?** Run the [real-agent smoke tests](#smoke-tests-with-real-agents).
-  If Claude Code blocks temporary MCP configs, use the
-  [manual MCP Tasks smoke test](#manual-mcp-tasks-smoke-test).
+  There is also a [manual MCP Tasks smoke test](#manual-mcp-tasks-smoke-test)
+  for an existing, approved TaskParking registration.
   To check when an agent chooses to park and how it resumes, use the
   [agent scenarios](examples/agent_guide/README.md#running-a-scenario).
 - **Testing hosted?** Use the [hosted MCP check](examples/hosted/check_hosted.py)
@@ -34,10 +34,26 @@ To include PostgreSQL cases, set `TASKPARKING_TEST_PG_DSN` to a **disposable
 test database** (the tests clear its TaskParking tables), then run:
 
 ```bash
-uv run --with 'psycopg[binary]' pytest -q
+uv sync --frozen --all-packages --all-extras
+TASKPARKING_REQUIRE_TEST_PG=1 uv run --no-sync pytest -q -ra packages/taskparking/tests/test_store_backends.py
 ```
 
 Without a DSN, PostgreSQL cases are skipped and the same store tests run on SQLite.
+CI runs the workspace suite on Python 3.11 and 3.12 and tests both storage backends
+against a disposable PostgreSQL service without backend skips.
+
+## Checking distributions
+
+Run `uv build --all-packages` to build the wheels and source archives. CI checks the
+MIT notice in all four artifacts, installs the helper on its own, then installs the
+core wheel and runs the timer check outside the checkout. Publish `taskparking-server`
+first so the published `taskparking` wheel can resolve its dependency.
+
+The hosted Dockerfile pins uv. The default build preserves existing mount behavior;
+`docker build -f deploy/hosted/Dockerfile --target nonroot -t taskparking:nonroot .`
+opts into UID/GID `10001:10001`. Use a fresh Docker volume or one already writable by
+that UID/GID, with a readable mounted config. Neither target changes existing
+mount ownership.
 
 ## Smoke tests with real agents
 
@@ -49,18 +65,20 @@ examples/smoke/opencode.sh
 
 Each script:
 
-1. Creates a temp directory with its own `TASKPARKING_HOME`, so it starts
-   a fresh daemon and never touches your real parks or config.
-2. Sets the command waker as default and a 1 s tick.
-3. Registers `taskparking` and `slow-experiment` with the agent for that
-   directory only.
+1. Sets both `TASKPARKING_HOME` and `TASKPARKING_CONFIG` to fresh test paths.
+   The test daemon has its own SQLite store, with upstream discovery disabled.
+2. Uses the command waker and a 1 s tick, with no notifications. A missing
+   agent session ID fails the test instead of resuming the most recent session.
+3. Registers only `taskparking` with the agent. The daemon starts the test
+   upstream from its explicit `slow-experiment` config.
 4. Runs the agent headless with the prompt from `examples/two_hop/PROMPT.md`.
    The agent should call `taskparking.call`, get `parked: true`, say
    "Parked as P-…" and exit.
-5. Waits for the daemon to resume the agent's session; the resumed
-   agent must write `alpha.result.json`.
-6. **Passes only if that file appears.** So a vague handoff note fails
-   the test even if the waker fired.
+5. Matches the reported ID to the one waiting Tasks park for this project
+   and session, and checks that `alpha.result.json` does not yet exist.
+6. Waits for the command wake to finish. Passes only when that park is
+   `done`, and the parsed file and stored result both match the expected
+   experiment name, seed, duration, and value.
 
 Knobs:
 
@@ -69,39 +87,35 @@ Knobs:
 | `EXPERIMENT_SECONDS` | 90 | experiment length; > 60 so a plain call would time out |
 | `WAKE_TIMEOUT` | 420 | seconds to wait for the result file |
 
-On failure the script prints the parks, the last 80 lines of the daemon
-log and the wake logs. The temp directory is kept; its path is printed at
-the end. Successful runs leave the directory too, so you can read the
-wake logs.
+On a verification failure the script prints the failing check and the recent
+daemon and wake logs. The private temp directory is kept on success and
+failure; its path is printed at the end.
 
 Before you run them:
 
 - **They spend tokens.** Two short agent runs per script.
-- **They skip permission prompts** (`--dangerously-skip-permissions` for
-  Claude Code; `sandbox_mode = "workspace-write"` and `approval_policy = "never"` in
-  the isolated Codex config) because nobody is there to
-  approve writing the result file. That's acceptable only because they run
-  in a throwaway temp directory. Don't copy those flags into real configs.
-- **Codex** gets an isolated `CODEX_HOME` with a copy of your
-  `~/.codex/auth.json`.
-- **Claude Code**: the resumed `claude --print --resume` session reads
-  `.mcp.json` from the working directory; the script writes one there.
+- **Claude Code** requires `--restricted` (2.1.248 or later) and uses
+  `dontAsk` for both hops. The first run has no built-in file or shell tools;
+  the resumed run allows TaskParking `resume` and writes only the result path.
   An [exclusive managed MCP configuration](https://code.claude.com/docs/en/managed-mcp#exclusive-control-with-managed-mcpjson)
   blocks the test's temporary servers. The script reports `[smoke] BLOCKED`
-  and exits nonzero without changing policy or retrying. Use the
-  [manual MCP Tasks smoke test](#manual-mcp-tasks-smoke-test) on that machine.
-- **OpenCode**: its headless flags differ between
-  versions. If it parks but never resumes, check `wakes/*.log` and adjust
-  `[wakers.command].opencode` (see the comments in `opencode.sh`).
+  and exits nonzero without changing policy or retrying.
+- **Codex** uses a read-only sandbox on the first hop and workspace-write on
+  resume, with sandbox network access and escalations disabled. The script
+  uses a private `CODEX_HOME` and removes its copied `auth.json` on exit.
+- **OpenCode** uses isolated XDG directories and project-specific tool rules
+  for supported v1 and v2 configs. V2 uses a standalone server. Supply test
+  provider credentials via the environment; this script does not copy saved logins.
+- These are agent-specific tool and workspace controls, not interchangeable
+  OS sandboxes. Use approved test accounts. The checks do not certify every
+  client version or prove what an agent did beyond the observed artifacts
+  and park state.
 
 Expected output on success:
 
 ```
-[smoke] first run finished (should say 'Parked as P-...').
-[ { "parked_id": "P-…", "status": "waiting", … } ]
-[smoke] waiting up to 420s for /tmp/tp-smoke-…/alpha.result.json ...
-[smoke] PASS: result recorded:
-{"experiment": "alpha", "seed": 42, "value": 0.…, "duration_s": 90}
+[smoke] P-… is waiting; allowing 420s for the command wake.
+[smoke] PASS: P-… completed its wake and recorded {"experiment": "alpha", "seed": 42, "value": 0.255521, "duration_s": 90}
 ```
 
 ### Manual MCP Tasks smoke test

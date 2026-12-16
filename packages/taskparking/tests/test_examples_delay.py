@@ -66,15 +66,18 @@ async def test_delay_callback_completes_webhook_park(cfg, make_daemon, fake_wake
     try:
         out = await d.park(handoff, {"kind": "webhook"}, origin=origin)
         # the park's `callback` values: a signed ticket.finished event (convention level 3, v1.2)
-        await d.upstream.call_tool("delay-server", "start_delay",
-                                   {"seconds": 0.2, "payload": {"build": 88}, **out["callback"]})
+        ticket = await d.upstream.call_tool("delay-server", "start_delay",
+                                            {"seconds": 0.2, "payload": {"build": 88}, **out["callback"]})
         for _ in range(30):
             await asyncio.sleep(0.1)
             if d.store.get(out["parked_id"]).status == models.DONE:
                 break
         p = d.store.get(out["parked_id"])
         assert p.status == models.DONE
-        assert p.result["payload"] == {"build": 88} and p.result["callback"] == "delivered"
+        terminal = await d.upstream.call_tool("delay-server", "check_ticket", {"ticket_id": ticket["ticket_id"]})
+        assert terminal["status"] == "done"
+        assert p.result == terminal["result"]
+        assert p.result["payload"] == {"build": 88}
         assert [c["parked_id"] for c in fake_waker.calls] == [p.id]
     finally:
         await d.webhooks.stop()

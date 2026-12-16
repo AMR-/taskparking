@@ -19,6 +19,5 @@
 
 ## Check
 
-```bash
-uv run python examples/agent_guide/check.py --scenario two_parallel --since 15m
-```
+Use the [scenario checker](../README.md#running-a-scenario) with `--scenario two_parallel`
+and both reported IDs as separate `--park-id` flags.

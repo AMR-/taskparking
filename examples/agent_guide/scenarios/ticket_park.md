@@ -26,6 +26,5 @@
 
 ## Check
 
-```bash
-uv run python examples/agent_guide/check.py --scenario ticket_park --since 15m --work-dir .
-```
+Use the [scenario checker](../README.md#running-a-scenario) with `--scenario ticket_park`,
+the reported park ID, and the original project path.

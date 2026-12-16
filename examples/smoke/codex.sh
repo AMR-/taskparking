@@ -1,51 +1,42 @@
 #!/usr/bin/env bash
 # Smoke test: Codex parks via TaskParking, exits, gets resumed by `codex exec resume`.
 #
-# Notes (verified 2026-12-07 against developers.openai.com/codex; re-verify on upgrade):
-#   - Codex has no MCP Tasks support, so TaskParking is the only way to park here.
-#   - MCP servers: [mcp_servers.<name>] in $CODEX_HOME/config.toml. We use an isolated CODEX_HOME
-#     so your real config is untouched, and copy auth.json into it. The daemon is started by the
-#     TaskParking front that Codex spawns, so it inherits this CODEX_HOME and discovers the same
-#     servers; the resumed `codex exec resume` reads the same config.
-#   - Permissions: `codex exec` is non-interactive and the default sandbox is read-only, so the
-#     resumed run could not write the result file. The isolated config sets
-#     sandbox_mode = "workspace-write" and approval_policy = "never" (the old --full-auto flag is
-#     deprecated). Safe only because this runs in a throwaway directory.
-#   - Session id: read from $CODEX_HOME/state_5.sqlite or session_index.jsonl; if that fails the
-#     waker falls back to `codex exec resume --last`.
-source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# Sandbox and MCP keys: https://developers.openai.com/codex/config-reference/
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh" codex
 
-export CODEX_HOME="$WORK/codex-home"
+original_codex_home="${CODEX_HOME:-$HOME/.codex}"
+export CODEX_HOME="$STATE/codex-home"
 mkdir -p "$CODEX_HOME"
-[ -f "$HOME/.codex/auth.json" ] && cp "$HOME/.codex/auth.json" "$CODEX_HOME/auth.json"
+if [[ -f "$original_codex_home/auth.json" ]]; then
+  cp "$original_codex_home/auth.json" "$CODEX_HOME/auth.json"
+  trap 'cleanup; rm -f -- "$CODEX_HOME/auth.json"' EXIT
+fi
 
-python3 - "$CODEX_HOME/config.toml" "$TP_CMD" "$EXP_CMD" "${TP_ARGS[*]}" "${EXP_ARGS[*]}" "$WORK" <<'PY'
-import sys, shlex, json
-path, tp_cmd, exp_cmd, tp_args, exp_args, work = sys.argv[1:7]
-q = json.dumps  # TOML basic strings accept JSON string escaping for our paths
-def toml_list(s): return "[" + ", ".join(q(a) for a in shlex.split(s)) + "]"
-open(path, "w").write(f'''
+cat > "$CODEX_HOME/config.toml" <<EOF
 sandbox_mode = "workspace-write"
 approval_policy = "never"
 
-[projects.{q(work)}]
-trust_level = "trusted"
+[sandbox_workspace_write]
+network_access = false
+exclude_slash_tmp = true
+exclude_tmpdir_env_var = true
 
 [mcp_servers.taskparking]
-command = {q(tp_cmd)}
-args = {toml_list(tp_args)}
+command = "$TP_CMD"
+args = $(json_array "${TP_ARGS[@]}")
+required = true
+env_vars = ["OPENAI_API_KEY", "CODEX_API_KEY"]
 
-[mcp_servers.slow-experiment]
-command = {q(exp_cmd)}
-args = {toml_list(exp_args)}
-''')
-PY
+[mcp_servers.taskparking.env]
+$(toml_env TASKPARKING_CONFIG TASKPARKING_HOME TASKPARKING_LOG CODEX_HOME)
+EOF
+cat >> "$TASKPARKING_CONFIG" <<'EOF'
+codex = "codex exec -C {cwd} --sandbox workspace-write resume {session} {prompt}"
+EOF
 
 cd "$WORK"
+git init --quiet --template=
 echo "[smoke] running codex exec in $WORK"
-codex exec -C "$WORK" "$PROMPT" | tee "$WORK/first-run.txt"
+codex exec -C "$WORK" --sandbox read-only "$PROMPT" | tee "$STATE/first-run.txt"
 
-echo "[smoke] first run finished (should say 'Parked as P-...')."
-TASKPARKING_HOME="$TASKPARKING_HOME" uv --directory "$REPO_ROOT" run taskparking list
-
-wait_for_result
+wait_for_result codex "$STATE/first-run.txt"

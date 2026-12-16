@@ -10,14 +10,19 @@ import sys
 import urllib.error
 import urllib.request
 
+import httpx2
 import pytest
 
 import tasksfake
-from taskparking import models
-from taskparking.identity import Identity, StoredTokens
+from taskparking import models, remote
+from taskparking.config import UpstreamSpec
+from taskparking.identity import Identity, StoredTokens, _hash
 from taskparking.relay_client import Relay, cwd_allowed
 from taskparking.remote import RemoteClient, RemoteError, check_url
+from taskparking.wakers.base import WakeContext
 from taskparking.wakers.command import CommandWaker
+from taskparking.wakers.httppost import PostError, post_json
+from taskparking.wakers.targets import TargetWaker
 
 from httpstub import Stub
 
@@ -73,6 +78,7 @@ async def test_relay_failure_and_timeout_go_to_wake_failed(make_daemon, clock, h
 
 async def test_old_relay_report_does_not_finish_next_wake(make_daemon, cfg, handoff, monkeypatch):
     cfg.hosted.ticket_upstreams = ["test"]
+    cfg.upstreams["test"] = UpstreamSpec("test", url="https://test.example.invalid/mcp")
     d = make_daemon()
     session = tasksfake.FakeSession(tasksfake.Status("working"))
     tasksfake.install(monkeypatch, d, session)
@@ -212,8 +218,56 @@ def test_cwd_allowed(tmp_path):
 def test_remote_url_must_be_https():
     assert check_url("https://tp.example/") == "https://tp.example"
     assert check_url("http://127.0.0.1:8000") == "http://127.0.0.1:8000"
-    with pytest.raises(RemoteError):
-        check_url("http://tp.example")
+    assert check_url("http://[::1]:8000/") == "http://[::1]:8000"
+    for bad in ("http://tp.example", "https:", "https:///not-a-host", "https://tp.example:99999",
+                "https://user@tp.example", "https://tp.example?", "https://tp.example#",
+                "https://tp.example/path", "https://tp.example\\other", " https://tp.example"):
+        with pytest.raises(RemoteError, match="must be an HTTPS origin"):
+            check_url(bad)
+
+
+async def test_remote_response_size_and_shape(monkeypatch):
+    with Stub([(200, {"ok": True, "result": "a" * 100}), (503, ["not an error object"]),
+               (200, ["not a job response"]), (200, ["not an RPC response"])]) as stub:
+        client = RemoteClient(stub.url, "synthetic-token")
+        monkeypatch.setattr(remote, "MAX_RESPONSE_BYTES", 64)
+        with pytest.raises(RemoteError, match="response .* is too large") as error:
+            await client.call("whoami")
+        assert error.value.status == 200
+        with pytest.raises(RemoteError, match="HTTP 503") as error:
+            await client.call("whoami")
+        assert error.value.status == 503
+        with pytest.raises(RemoteError, match="invalid relay jobs response"):
+            await client.relay_jobs("laptop", 0)
+        with pytest.raises(RemoteError, match="remote call failed"):
+            await client.call("whoami")
+
+
+async def test_remote_and_static_wake_refuse_redirects():
+    with Stub() as destination:
+        redirect = {"Location": destination.url + "/unused"}
+        with Stub([(302, {}, redirect), (307, {}, redirect), (303, {}, redirect), (301, {}, redirect)]) as source:
+            client = RemoteClient(source.url, "synthetic-token")
+            with pytest.raises(RemoteError, match="redirect refused") as rpc:
+                await client.call("whoami")
+            assert rpc.value.status == 302
+            with pytest.raises(RemoteError, match="redirect refused") as relay:
+                await client.relay_jobs("laptop", 0)
+            assert relay.value.status == 307
+            with pytest.raises(PostError, match="HTTP 303") as wake:
+                await post_json(source.url + "/wake", {"synthetic": True}, {"X-TaskParking-Signature": "test"})
+            assert wake.value.status == 303
+            parked = models.Parked(id="P-00000001", created_at=1, handoff="synthetic", wait_kind=models.WAIT_TIMER)
+            ctx = WakeContext(parked=parked, outcome=models.DONE, prompt="synthetic")
+            spec = {"type": "chatgpt", "trigger_id": "agtch_test", "token": "synthetic-token", "api_base": source.url}
+            with pytest.raises(PostError, match="HTTP 301") as trigger:
+                await TargetWaker("example", spec).fire(ctx)
+            assert trigger.value.status == 301
+            with pytest.raises(PostError, match="api_base must be HTTPS"):
+                await TargetWaker("example", {**spec, "api_base": source.url + "?other"}).fire(ctx)
+        assert [req["path"] for req in source.requests] == ["/api/rpc", "/relay/jobs?machine=laptop&wait=0", "/wake",
+                                                           "/v1/workspace_agents/agtch_test/trigger"]
+        assert destination.requests == []
 
 
 # -- platform targets ---------------------------------------------------------------------------
@@ -237,10 +291,31 @@ async def test_chatgpt_target(make_daemon, cfg, clock, handoff, monkeypatch):
     req = stub.requests[-1]
     assert req["path"] == "/v1/workspace_agents/agtch_x1/trigger"
     assert req["headers"]["authorization"] == "Bearer tok-123"
-    assert req["headers"]["idempotency-key"] == f"taskparking-{p.id}-done"
+    assert p.wake_event
+    assert req["headers"]["idempotency-key"] == f"taskparking-{p.id}-{p.wake_event}"
     assert req["headers"]["idempotency-key"] == stub.requests[0]["headers"]["idempotency-key"]
     assert req["json"]["conversation_key"] == f"taskparking-{p.id}"
     assert f'parked_id="{p.id}"' in req["json"]["input"]
+
+
+async def test_chatgpt_retries_keep_key_but_new_input_round_changes_it(make_daemon, cfg, handoff):
+    with Stub([(400, {}), (202, {}), (202, {})]) as stub:
+        cfg.targets = {"gpt": {"type": "chatgpt", "trigger_id": "agtch_x1", "token": "test-key",
+                               "api_base": stub.url}}
+        d = make_daemon()
+        out = await d.park(handoff, {"kind": "timer", "in_seconds": 5}, waker="gpt")
+        pid = out["parked_id"]
+        await d.watcher.complete(d.store.get(pid), models.INPUT_REQUIRED, {"round": 1}, final=models.INPUT_REQUIRED)
+        assert d.store.get(pid).status == models.WAKE_FAILED
+        await d.watcher.retry_wake(pid)
+        assert d.store.get(pid).status == models.INPUT_REQUIRED
+        # Model the transition made after the upstream acknowledges the answer.
+        assert d.store.transition(pid, models.INPUT_REQUIRED, models.WAITING)
+        await d.watcher.complete(d.store.get(pid), models.INPUT_REQUIRED, {"round": 2}, final=models.INPUT_REQUIRED)
+        assert d.store.get(pid).status == models.INPUT_REQUIRED
+    first, retry, second = [req["headers"]["idempotency-key"] for req in stub.requests]
+    assert first == retry
+    assert second != first
 
 
 async def test_power_automate_target_and_non_retryable_failure(make_daemon, cfg, clock, handoff):
@@ -323,6 +398,10 @@ async def test_hosted_routes_end_to_end(make_daemon, cfg, clock, handoff, tmp_pa
         # the laptop relay picks the wake up and reports back over HTTP
         jobs = await client.relay_jobs("lap-1", 0)
         assert [j["kind"] for j in jobs] == ["wake"]
+        report_url = base + "/relay/jobs/" + jobs[0]["id"]
+        for raw in (b'{"ok":"false"}', b'{"ok":1}', b'{}', b'[]', b'{"ok":true,"report":1e309}'):
+            status, error = await asyncio.to_thread(_http, "POST", report_url, raw=raw, token=token)
+            assert status == 400 and "error" in error
         await client.relay_done(jobs[0]["id"], True, {"state": "running"})
         res = await client.call("resume", parked_id=pid)
         assert res["status"] == "done" and res["result"] == {"answer": 42}
@@ -330,22 +409,98 @@ async def test_hosted_routes_end_to_end(make_daemon, cfg, clock, handoff, tmp_pa
         assert await RemoteClient(base, bob_token).call("list") == []
         st, _ = await asyncio.to_thread(_http, "GET", base + "/relay/jobs?machine=lap-1&wait=0")
         assert st == 401
-        # An oversized body is refused from Content-Length, before it's read. The server may close
-        # the connection while the client is still sending, so a reset is as good as the 413.
-        try:
-            st, _ = await asyncio.to_thread(_http, "POST", base + "/api/rpc",
-                                            raw=b"x" * (cfg.hosted.max_body_bytes + 1), token=token)
-            assert st == 413
-        except (ConnectionResetError, BrokenPipeError, urllib.error.URLError):
-            pass
     finally:
         await srv.stop()
 
 
-async def test_hosted_refuses_unauthenticated_public_bind(make_daemon, cfg):
+async def test_hosted_rejects_declared_and_streamed_oversize_bodies(make_daemon, cfg):
     from taskparking.hosted import HostedServer
 
-    cfg.hosted.auth = "none"
-    cfg.hosted.host = "0.0.0.0"
-    with pytest.raises(RuntimeError, match="only allowed with host"):
-        await HostedServer(make_daemon(), cfg, with_mcp=False).start()
+    cfg.hosted.port = 0
+    cfg.hosted.auth = "tokens"
+    cfg.hosted.max_body_bytes = 64
+    cfg.hosted.admin.enabled = True
+    cfg.hosted.admin.token_hash = _hash("synthetic-admin-token")
+    d = make_daemon()
+    token, _ = StoredTokens(d.store).create("acme", "alice")
+    srv = HostedServer(d, cfg)
+    await srv.start()
+    try:
+        async def chunks():
+            yield b"x" * 32
+            yield b"x" * 33
+
+        async with httpx2.AsyncClient() as client:
+            for path, credential in (("/api/rpc", token), ("/relay/jobs/unused", token),
+                                     ("/webhook/unused", None), ("/admin/users", "synthetic-admin-token"),
+                                     ("/mcp", token)):
+                headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+                if credential:
+                    headers["Authorization"] = f"Bearer {credential}"
+                for content in (b"x" * 65, chunks()):
+                    res = await client.post(srv.base_url + path, headers=headers, content=content)
+                    assert res.status_code == 413, (path, res.text)
+    finally:
+        await srv.stop()
+
+
+async def test_body_reader_does_not_consume_past_size_limit():
+    from taskparking.hosted import RequestBodyError, read_body
+
+    class Request:
+        headers = {"content-length": "0011"}
+        can_stream = False
+
+        async def stream(self):
+            assert self.can_stream  # Oversize/malformed declared lengths must not read the body.
+            yield b"abc"
+            yield b"defghijk"
+            pytest.fail("the stream was read again after exceeding the limit")
+
+    req = Request()
+    with pytest.raises(RequestBodyError) as oversized_declared:
+        await read_body(req, 10)
+    assert oversized_declared.value.status == 413
+    req.headers = {"content-length": "-1"}
+    with pytest.raises(RequestBodyError) as malformed:
+        await read_body(req, 10)
+    assert malformed.value.status == 400
+    req.headers = {}
+    req.can_stream = True
+    with pytest.raises(RequestBodyError) as oversized_stream:
+        await read_body(req, 10)
+    assert oversized_stream.value.status == 413
+
+
+async def test_hosted_rejects_nonfinite_or_invalid_json_before_mutating(make_daemon, cfg, handoff):
+    from taskparking.hosted import HostedServer
+
+    cfg.hosted.enabled = True
+    cfg.hosted.port = 0
+    cfg.hosted.auth = "tokens"
+    d = make_daemon()
+    token, _ = StoredTokens(d.store).create("acme", "alice")
+    srv = HostedServer(d, cfg, with_mcp=False)
+    d.hosted = srv
+    await srv.start()
+    try:
+        async with httpx2.AsyncClient() as client:
+            headers = {"Authorization": f"Bearer {token}"}
+            params = {"handoff": handoff, "wait_on": {"kind": "timer", "in_seconds": "sentinel"}}
+            before = json.dumps({"method": "park", "params": params}).encode()
+            for wire in (b"NaN", b"-Infinity", b"1e309", b'"Infinity"', b'"-inf"', b'"\\uD800"', b'"\xff"'):
+                data = before.replace(b'"sentinel"', wire)
+                res = await client.post(srv.base_url + "/api/rpc", headers=headers, content=data)
+                assert res.status_code == 400 and res.json()["ok"] is False
+            assert d.store.list() == []
+            res = await client.get(srv.base_url + "/relay/jobs?machine=lap-1&wait=NaN", headers=headers)
+            assert res.status_code == 400 and res.json() == {"error": "wait must be a finite number"}
+            assert d.store.owner_relay_data("acme", "alice")["relays"] == []
+
+            out = await RemoteClient(srv.base_url, token).call("park", handoff=handoff, wait_on={"kind": "webhook"})
+            for raw in (b'{"data":[1e309]}', b'"\xff"'):
+                res = await client.post(out["webhook_url"], content=raw)
+                assert res.status_code == 400
+            assert d.store.get(out["parked_id"]).status == models.WAITING
+    finally:
+        await srv.stop()

@@ -15,6 +15,5 @@
 
 ## Check
 
-```bash
-uv run python examples/agent_guide/check.py --scenario short_inline --since 5m
-```
+Use the [scenario checker](../README.md#running-a-scenario) with `--scenario short_inline`
+and no `--park-id`. Confirm the inline tool result in the transcript.

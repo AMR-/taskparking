@@ -17,7 +17,7 @@ To try the hosted endpoint without deploying, follow the
 - [7. Laptops: remote front and relay](#7-laptops-remote-front-and-relay)
 - [8. Connect cloud agents](#8-connect-cloud-agents)
 - [9. Security](#9-security)
-- [10. Storage and several instances](#10-storage-and-several-instances)
+- [10. Storage and active watcher](#10-storage-and-active-watcher)
 - [11. Operations](#11-operations)
 - [Provisioning accounts with the admin API](#provisioning-accounts-with-the-admin-api)
 - [Stored wake targets and notification routes](#stored-wake-targets-and-notification-routes)
@@ -131,7 +131,7 @@ host = "127.0.0.1"          # behind your TLS proxy ("0.0.0.0" inside a containe
 port = 8000
 public_url = "https://tp.example.com"
 mcp_path = "/mcp"
-auth = "tokens+oidc"        # tokens | oidc | tokens+oidc | none (127.0.0.1 only; tests)
+auth = "tokens+oidc"        # tokens | oidc | tokens+oidc | none (direct loopback development only)
 default_tenant = "default"
 allowed_tenants = []        # which companies may sign in (see §4.2)
 ticket_upstreams = []       # upstreams signed-in callers may make the daemon poll (§9)
@@ -154,8 +154,9 @@ tp.example.com {
 }
 ```
 
-If you use another public proxy, block `/admin*` there too. With nginx,
-set `proxy_http_version 1.1`, `proxy_buffering off`,
+Never put an `auth = "none"` listener behind a proxy or tunnel. Use `tokens`,
+`oidc`, or `tokens+oidc` on a proxied deployment. If you use another public
+proxy, block `/admin*` there too. With nginx, set `proxy_http_version 1.1`, `proxy_buffering off`,
 `proxy_read_timeout 90s` (relay long-polls are 25 s; MCP calls up to 45 s),
 and forward `X-Forwarded-*`.
 
@@ -185,7 +186,9 @@ tokens and suspended users get HTTP 403. Used by:
   Use OAuth for per-person parks.
 - scripts and tests.
 
-Our own routes (`/api/rpc`, `/relay/*`) accept API tokens only.
+Our own routes (`/api/rpc`, `/relay/*`) accept API tokens only, regardless
+of the MCP auth mode. The laptop's JSON client connects to the configured
+HTTPS origin and rejects HTTP redirects. Use the final origin in `[remote].url`.
 
 ### 4.2 Company sign-in (`auth = "oidc"`)
 
@@ -273,8 +276,13 @@ Admin views over the local socket on the server:
 
 ```bash
 taskparking list --tenant <id> [--user <id>]
-taskparking notify-test --tenant <id> me
+taskparking notify-test --tenant <id> log
 ```
+
+The `log` contact checks notification handling on the server. To test
+desktop delivery to a user, have that user create a short timer park with
+`notify: ["me"]` from their connected laptop, then check that the relay
+displays the toast.
 
 ## 6. Wake targets
 
@@ -330,8 +338,10 @@ token = "${CHATGPT_AGENT_TOKEN}"
 
 TaskParking POSTs `{"input": <wake prompt>, "conversation_key": "taskparking-<park id>"}`
 to `https://api.chatgpt.com/v1/workspace_agents/<id>/trigger` with an
-`Idempotency-Key`, and stores the returned `conversation_url` on the park
-(`wake_link`), which notifications include.
+`Idempotency-Key`. For an operator-configured static target, TaskParking can store
+the returned `conversation_url` on the park (`wake_link`), which notifications include.
+The key is based on the park ID and outcome; separate `input_required` rounds
+for one park are not assigned distinct keys.
 
 ### 6.3 Any HTTP endpoint
 
@@ -344,9 +354,20 @@ secret = "${CI_HOOK_SECRET}"
 
 Same signed body as the `webhook` waker.
 
-A target failure (after retries: connection errors, 429, 5xx) puts the park
-in `wake_failed`; the user is notified and can resume by hand, or an admin
-runs `taskparking retry-wake P-…`.
+HTTP destinations do not follow redirects. Configure the final endpoint.
+Static destinations retry connection errors and HTTP 408, 425, 429, 500, 502,
+503 and 504. Managed destinations make one attempt and discard the response
+body, so they don't return conversation details or a `wake_link`. A target
+failure puts the park in `wake_failed`; the user can resume by hand or an
+operator can run `taskparking retry-wake P-…`.
+
+New parks bind to the selected destination revision when created. If
+the target changes or a scoped override is removed, an existing park
+won't send its result to a replacement or fallback. Retrieve the result
+with `resume`; select the new target when creating subsequent parks.
+Notification recipients and routes are checked against their original
+bindings too. Parks created before destination bindings were introduced
+still resolve by name.
 
 ## 7. Laptops: remote front and relay
 
@@ -457,33 +478,39 @@ instructions block so agents behave the same either way.
   under 5 minutes old. `[webhook_receiver].require_signature = true`
   refuses unsigned POSTs for such parks; `[webhook_receiver].secret`
   requires an HMAC on the other (plain) POSTs. These settings apply to the
-  hosted route too. `auth = "none"` is refused unless bound to 127.0.0.1.
+  hosted route too. `auth = "none"` is for local MCP development only: bind
+  to `127.0.0.1`, `::1`, or `localhost`, and leave `public_url` unset.
+  Requests must come directly from loopback with a loopback Host and no
+  proxy forwarding headers or non-loopback Origin. All local MCP callers
+  in this mode share one anonymous identity.
 - **Per-user isolation.** Every tool, `/api/rpc` method and relay call is
   scoped to (tenant, user) from the token. Identity is never taken from a
   request body. Tenant ids are restricted to safe characters (they name
   folders); `local` is reserved.
-- **Signed-in callers can't use the server's credentials.** Polling a
-  ticket or calling a tool on an upstream means the daemon calls it with
-  *its* credentials, so it's refused unless the upstream is listed in
-  `[hosted].ticket_upstreams`. Hosted parks normally use webhooks: the
-  service pushes the result.
+- **Trust model for upstreams.** Keep `[hosted].ticket_upstreams` empty
+  unless every hosted caller is trusted with the configured upstream
+  account's access. An entry delegates the daemon's credentials at server
+  granularity, including caller-selected tools and upstream object IDs.
+  TaskParking's per-user park isolation does not scope the upstream
+  account's permissions. Prefer webhooks and timers on shared deployments.
 - **No commands on the server from callers.** The `command` waker isn't
   available to signed-in callers; laptop wakes go to the relay, which runs
   only its own local templates, in allowed directories.
 - **Notifications can only reach configured contacts**, and carry pointers,
   not results.
-- **Limits:** `max_open_parks_per_user` (500 unless overridden per user), request bodies
-  (`max_body_bytes`, 1 MB), `wait` capped at 45 s, relay polls at 55 s.
+- **Limits:** `max_open_parks_per_user` (500 unless overridden per user),
+  MCP, RPC, relay report, webhook and admin request bodies (`max_body_bytes`,
+  1 MB), `wait` capped at 45 s, relay polls at 55 s. Relay jobs are
+  isolated by account; machine names are routing labels, not device credentials.
 - **Secrets** stay `${VAR}` references in operator-edited config. API tokens
   are hashed and managed destination credentials are encrypted. Protect the
   daemon home, any legacy token file, and the secret key separately from backups.
 - **Results are stored in plain text** in the park store. Protect the
   database and its backups; use disk encryption.
 
-## 10. Storage and several instances
+## 10. Storage and active watcher
 
-SQLite (default) is fine for one instance. For managed backups, or several
-instances behind a load balancer, use Postgres:
+SQLite is the default. Use Postgres if you want a managed database or backups:
 
 ```toml
 [store]
@@ -502,14 +529,11 @@ relay jobs. The daemon checks on its first tick and then daily. Age is
 measured from finalization (or the wake/creation timestamp on older records).
 Open parks and retryable wake failures are kept. Default `0` keeps everything.
 
-With several instances: every instance runs the watcher; compare-and-swap
-transitions prevent multiple watchers from claiming the same wake attempt.
-Keep `stateless_http = true`.
-FastMCP's OAuth proxy keeps client registrations and tokens in its own
-storage (an encrypted disk store by default), which is per instance; for
-several instances with `oidc`, configure FastMCP's `client_storage` to a
-shared backend, or run one instance with OAuth (see FastMCP's docs for
-your version).
+Run **one active daemon/watcher per store**, including when using Postgres.
+Stop the old daemon before starting its replacement. On startup, recovery
+cannot distinguish an abandoned wake from one another daemon is still
+delivering. Active replicas sharing a store can cause duplicate delivery.
+Database sharing and `stateless_http = true` do not make active replication safe.
 
 ## 11. Operations
 
@@ -549,6 +573,11 @@ Send `Authorization: Bearer <admin token>`. Requests are audited without
 logging headers, paths, or bodies; the API limits authenticated requests to
 120 per minute per daemon. These are operator credentials, not user tokens.
 
+OIDC creates a local account on the first authorized MCP request. Existing
+OIDC park owners without a local account are registered on their next
+authorized request; they don't need a TaskParking API token. Use a stable
+OIDC user claim that fits in one URL path segment for these admin routes.
+
 - `POST /admin/users` accepts `tenant`, `user_id`, `email`, and optional
   `max_open_parks` (a non-negative integer, or `null` to inherit the hosted
   cap). It returns the user, a token ID and the plaintext token once.
@@ -571,8 +600,10 @@ logging headers, paths, or bodies; the API limits authenticated requests to
   credentials, all its parks, targets, notification history and relay
   state. It attempts to cancel active upstream tasks and unsubscribe event
   parks; if the upstream is unavailable, the subscription lapses at its TTL.
-  Deleting a TaskParking account does not remove access in an external
-  identity provider; manage that separately if you use OIDC.
+  This purges TaskParking data; it does not revoke the identity provider's
+  credentials. A caller still authorized by the IdP can sign in and create a
+  new local account. Remove their external access before purging if they
+  must not be able to return.
 - `GET /admin/stats` returns `users`, `open_parks`, and `wakes_last_24h`
   (parks with a recorded wake in that window).
 

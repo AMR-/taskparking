@@ -41,7 +41,8 @@ From Claude Code, ask:
 > Use hello-long-running-task-agent to ask how deploys work. Start it with
 > `start_ask_expert`, park the returned ticket with TaskParking, and tell me the park ID.
 
-The default waker sends a desktop notification when the ticket is ready.
+By default, TaskParking attempts a desktop notification when the ticket is
+ready. A desktop notifier must be available.
 Ask the agent to `resume` the park ID to retrieve the result. For other MCP
 clients, skills, or unattended resumes, see [Agent setup](docs/INTEGRATING.md).
 

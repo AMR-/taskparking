@@ -118,13 +118,13 @@
 #   {session}  origin session id      {cwd}  origin working directory
 #   {prompt}   the generated wake prompt (passed as ONE argument; never shell-parsed)
 #   {parked_id}
-# Verified 2026-12-07 against vendor docs; re-verify on upgrade.
+# Without a scoped session ID, the default starts a fresh run in the recorded project.
 # claude = 'claude --print --resume {session} {prompt}'
-# claude_no_session = 'claude --print --continue {prompt}'
+# claude_no_session = 'claude --print {prompt}'
 # codex = 'codex exec -C {cwd} resume {session} {prompt}'
-# codex_no_session = 'codex exec -C {cwd} resume --last {prompt}'
+# codex_no_session = 'codex exec -C {cwd} {prompt}'
 # opencode = 'opencode run --session {session} {prompt}'
-# opencode_no_session = 'opencode run --continue {prompt}'
+# opencode_no_session = 'opencode run {prompt}'
 # timeout_seconds = 1800
 
 [wakers.webhook]

@@ -22,16 +22,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
+import math
 import os
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 from taskparking import __version__
 from taskparking.config import Config
 from taskparking.contacts import ContactsError
 from taskparking.handoff import HandoffError
-from taskparking.identity import AccessDenied, Identity, IdentityError, StoredTokens, bearer, identity_from_claims
+from taskparking.hosted_auth import AuthMode, build_auth, hosted_auth_mode, mcp_identity
+from taskparking.identity import AccessDenied, Identity, IdentityError, StoredTokens, bearer, check_remote_tenant
+from taskparking.wakers.httppost import LOCAL_HOSTS, absolute_http_url
 from taskparking.webhook_receiver import WELL_KNOWN_BODY, WELL_KNOWN_PATH, process_delivery
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -42,7 +47,96 @@ log = logging.getLogger("taskparking.hosted")
 # What a laptop front may ask for over /api/rpc (never admin methods like shutdown or notify_test).
 RPC_METHODS = {"park", "call", "park_note", "wait", "resume", "list", "cancel", "retry_wake", "answer",
                "notifications", "whoami", "ping"}
-LOCAL_BIND = {"127.0.0.1", "localhost", "::1"}
+
+
+class RequestBodyError(ValueError):
+    def __init__(self, status: int, message: str):
+        self.status = status
+        super().__init__(message)
+
+
+async def read_body(request: Any, limit: int) -> bytearray:
+    from starlette.requests import ClientDisconnect
+
+    length = request.headers.get("content-length")
+    if length is not None:
+        if not length.isascii() or not length.isdecimal():
+            raise RequestBodyError(400, "invalid Content-Length")
+        # Compare as decimal text before converting any potentially long HTTP header to int.
+        digits = length.lstrip("0") or "0"
+        maximum = str(limit)
+        if (len(digits), digits) > (len(maximum), maximum):
+            raise RequestBodyError(413, "body too large")
+    body = bytearray()
+    try:
+        async for part in request.stream():
+            if len(body) + len(part) > limit:
+                raise RequestBodyError(413, "body too large")
+            body.extend(part)
+    except ClientDisconnect:
+        raise RequestBodyError(400, "incomplete request body") from None
+    return body
+
+
+def validate_json(value: Any) -> None:
+    """Reject values that can't be stored or sent back as strict UTF-8 JSON."""
+    pending = [iter((value,))]
+    while pending:
+        for item in pending[-1]:
+            if isinstance(item, dict):
+                pending.append(chain(item.keys(), item.values()))
+                break
+            if isinstance(item, (list, tuple)):
+                pending.append(iter(item))
+                break
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError("JSON numbers must be finite")
+            if isinstance(item, str):
+                item.encode("utf-8")
+        else:
+            pending.pop()
+
+
+def load_json(raw: bytes | bytearray) -> Any:
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        validate_json(body)
+    except (ValueError, RecursionError):
+        raise RequestBodyError(400, "body must be valid JSON with finite numbers") from None
+    return body
+
+
+def finite_number(value: Any, field: str, *, multiplier: float = 1) -> float:
+    try:
+        number = float(value)
+        if math.isfinite(number * multiplier):
+            return number
+    except (ValueError, TypeError, OverflowError):
+        pass
+    raise ValueError(f"{field} must be a finite number")
+
+
+def validate_params(method: str, params: dict[str, Any]) -> None:
+    validate_json(params)
+    if method == "park":
+        if (expiry := params.get("expires_in_hours")) is not None:
+            if type(expiry) not in (int, float):
+                raise ValueError("expires_in_hours must be a finite number")
+            finite_number(expiry, "expires_in_hours", multiplier=3600)
+        wait_on = params.get("wait_on")
+        if not isinstance(wait_on, dict):
+            raise ValueError("wait_on must be an object")
+        if "poll_interval_s" in wait_on:
+            finite_number(wait_on["poll_interval_s"], "wait_on.poll_interval_s")
+        if str(wait_on.get("kind", "")).lower() == "timer":
+            for name in ("wake_at", "in_seconds"):
+                if name in wait_on:
+                    finite_number(wait_on[name], f"wait_on.{name}")
+                    break
+    elif method == "wait" and "max_seconds" in params:
+        finite_number(params["max_seconds"], "max_seconds")
+    elif method == "call" and "inline_wait_s" in params:
+        finite_number(params["inline_wait_s"], "inline_wait_s")
 
 
 def error_status(e: BaseException) -> tuple[int, str]:
@@ -61,13 +155,14 @@ async def rpc_dispatch(daemon: "Daemon", identity: Identity, body: Any) -> tuple
     if not isinstance(body, dict) or not isinstance(body.get("method"), str):
         return 400, {"ok": False, "error": "body must be {\"method\": ..., \"params\": {...}}"}
     method = body["method"]
-    params = body.get("params") or {}
+    params = body.get("params", {})
     if method not in RPC_METHODS:
         return 400, {"ok": False, "error": f"unknown method {method!r}"}
     if not isinstance(params, dict):
         return 400, {"ok": False, "error": "params must be an object"}
     params = {k: v for k, v in params.items() if k not in ("identity", "tenant", "user")}
     try:
+        validate_params(method, params)
         if method == "ping":
             result: Any = {"version": __version__, "hosted": True, "you": identity.public()}
         else:
@@ -91,16 +186,6 @@ class HostedRoutes:
     def identity(self, request: Any) -> Identity | None:
         return self.tokens.verify(bearer(request.headers.get("authorization")))
 
-    async def _body(self, request: Any) -> bytes | None:
-        try:
-            length = int(request.headers.get("content-length", "0") or 0)
-        except ValueError:
-            length = -1
-        if length < 0 or length > self.cfg.hosted.max_body_bytes:
-            return None
-        raw = await request.body()
-        return raw if len(raw) <= self.cfg.hosted.max_body_bytes else None
-
     @staticmethod
     def _json(code: int, body: Any) -> Any:
         from starlette.responses import JSONResponse
@@ -112,14 +197,16 @@ class HostedRoutes:
 
     async def webhook(self, request: Any) -> Any:
         token = request.path_params["token"]
-        if request.headers.get("transfer-encoding", "").lower() == "chunked" and "content-length" not in request.headers:
-            return self._json(411, {"error": "chunked bodies not supported; send Content-Length"})
-        raw = await self._body(request)
-        if raw is None:
-            return self._json(413, {"error": f"body larger than {self.cfg.hosted.max_body_bytes} bytes"})
+        try:
+            raw = bytes(await read_body(request, self.cfg.hosted.max_body_bytes))
+            if raw:
+                load_json(raw)  # Check the original bytes; webhook signatures still use the raw body.
+        except RequestBodyError as exc:
+            return self._json(exc.status, {"error": str(exc)})
+        signature = request.headers.get("x-taskparking-signature")
         code, body = await process_delivery(self.cfg.webhook_receiver.secret, self.daemon.deliver_webhook,
                                             self.daemon._webhook_status, token, raw,
-                                            request.headers.get("x-taskparking-signature"),
+                                            signature if signature and signature.isascii() else None,
                                             request.url.query, headers=dict(request.headers),
                                             park_secret=self.daemon._webhook_secret,
                                             require_signature=self.cfg.webhook_receiver.require_signature)
@@ -132,13 +219,10 @@ class HostedRoutes:
         ident = self.identity(request)
         if ident is None:
             return self._json(401, {"ok": False, "error": "missing or invalid API token"})
-        raw = await self._body(request)
-        if raw is None:
-            return self._json(413, {"ok": False, "error": "body too large"})
         try:
-            body = json.loads(raw or b"null")
-        except ValueError:
-            return self._json(400, {"ok": False, "error": "body must be JSON"})
+            body = load_json(await read_body(request, self.cfg.hosted.max_body_bytes))
+        except RequestBodyError as exc:
+            return self._json(exc.status, {"ok": False, "error": str(exc)})
         code, reply = await rpc_dispatch(self.daemon, ident, body)
         return self._json(code, reply)
 
@@ -147,7 +231,7 @@ class HostedRoutes:
         if ident is None:
             return self._json(401, {"error": "missing or invalid API token"})
         try:
-            wait = float(request.query_params.get("wait", "25"))
+            wait = finite_number(request.query_params.get("wait", "25"), "wait")
             out = await self.daemon.relay_poll(request.query_params.get("machine", ""), wait, identity=ident)
         except Exception as e:  # noqa: BLE001
             code, msg = error_status(e)
@@ -158,13 +242,14 @@ class HostedRoutes:
         ident = self.identity(request)
         if ident is None:
             return self._json(401, {"error": "missing or invalid API token"})
-        raw = await self._body(request)
-        if raw is None:
-            return self._json(413, {"error": "body too large"})
         try:
-            body = json.loads(raw or b"{}")
-            out = await self.daemon.relay_done(request.path_params["job_id"], bool(body.get("ok")),
+            body = load_json(await read_body(request, self.cfg.hosted.max_body_bytes))
+            if not isinstance(body, dict) or type(body.get("ok")) is not bool:
+                raise RequestBodyError(400, "relay report needs a boolean ok field")
+            out = await self.daemon.relay_done(request.path_params["job_id"], body["ok"],
                                                body.get("report"), identity=ident)
+        except RequestBodyError as exc:
+            return self._json(exc.status, {"error": str(exc)})
         except Exception as e:  # noqa: BLE001
             code, msg = error_status(e)
             return self._json(code, {"error": msg})
@@ -186,43 +271,38 @@ class HostedRoutes:
 # -- MCP (FastMCP) --------------------------------------------------------------------
 
 
-def build_mcp(daemon: "Daemon", cfg: Config, tokens: StoredTokens) -> Any:
+def build_mcp(daemon: "Daemon", cfg: Config, tokens: StoredTokens, mode: AuthMode | None = None) -> Any:
     """The MCP connector. Same tools as the local front, minus local-only bits, scoped to the
     signed-in caller."""
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
 
-    from taskparking.hosted_auth import build_auth
     from taskparking.instructions import HOSTED_INSTRUCTIONS, RESUME_PROMPT
 
-    auth = build_auth(cfg, tokens)
+    if mode is None:
+        mode = hosted_auth_mode(cfg.hosted)
+    auth = build_auth(cfg, tokens, mode)
     mcp = FastMCP("taskparking", instructions=HOSTED_INSTRUCTIONS, version=__version__, auth=auth)
+    anonymous = (Identity(check_remote_tenant(cfg.hosted.default_tenant), "anonymous", source="anonymous")
+                 if mode is AuthMode.NONE else None)
 
     def who() -> Identity:
-        if auth is None:  # [hosted].auth = "none": local testing only (start() refuses public binds)
-            return Identity(cfg.hosted.default_tenant, "anonymous", source="anonymous")
+        if anonymous is not None:
+            return anonymous
         from fastmcp.server.dependencies import get_access_token
 
         tok = get_access_token()
         if tok is None:
             raise ToolError("not signed in")
         try:
-            ident = identity_from_claims(getattr(tok, "claims", None) or {}, cfg.hosted)
-            if ident.source == "token":
-                verified = tokens.verify(tok.token, record_use=False)
-                if verified is None:
-                    raise AccessDenied("API token is no longer active")
-                return verified
-            user = daemon.store.get_user(ident.tenant, ident.user)
-            if user and user["status"] == "suspended":
-                raise AccessDenied("user is suspended")
-            return ident
+            return mcp_identity(tok, cfg.hosted, tokens, mode)
         except IdentityError as e:
             raise ToolError(str(e)) from e
 
     async def run(method: str, **params: Any) -> Any:
         ident = who()
         try:
+            validate_params(method, params)
             return await getattr(daemon, method)(**params, identity=ident)
         except Exception as e:  # noqa: BLE001
             code, msg = error_status(e)
@@ -330,28 +410,68 @@ class AccountTokenGuard:
         await self.app(scope, receive, send)
 
 
+class LocalHostedGuard:
+    """Prevent normal public proxy traffic or browser origins on the no-auth listener."""
+
+    def __init__(self, app: Any):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        from starlette.datastructures import Headers
+
+        if scope["type"] == "http":
+            headers = Headers(scope=scope)
+            hosts = headers.getlist("host")
+            origins = headers.getlist("origin")
+            try:
+                address = ipaddress.ip_address(scope["client"][0])
+                host = absolute_http_url("http://" + hosts[0])
+                origin = absolute_http_url(origins[0]) if origins else None
+                allowed = (address.is_loopback and len(hosts) == 1 and len(origins) <= 1
+                           and host.hostname in LOCAL_HOSTS and not host.path and not host.query
+                           and (origin is None or (origin.hostname in LOCAL_HOSTS and not origin.path
+                                                   and not origin.query))
+                           and not any(k == "forwarded" or k.startswith("x-forwarded-") for k in headers))
+            except (ValueError, KeyError, TypeError, IndexError):
+                allowed = False
+            if not allowed:
+                await HostedRoutes._json(403, {"error": 'auth = "none" requires a direct loopback request'})(
+                    scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 class AuthenticatedAccountGuard:
     """Runs after MCP's authentication backend, including for OIDC callers."""
 
-    def __init__(self, app: Any, *, daemon: "Daemon", path: str):
-        self.app, self.daemon, self.path = app, daemon, path
+    def __init__(self, app: Any, *, cfg: Config, path: str, tokens: StoredTokens, mode: AuthMode,
+                 required_scopes: list[str]):
+        self.app, self.cfg, self.path = app, cfg, path
+        self.tokens, self.mode, self.required_scopes = tokens, mode, required_scopes
 
     async def __call__(self, scope, receive, send) -> None:
         from fastmcp.server.dependencies import get_access_token
 
         if scope["type"] == "http" and scope["path"] == self.path:
             token = get_access_token()
-            if token is not None:
+            # FastMCP supplies its own incorrect-scope/missing-token response. Do not
+            # enroll an account until the credential satisfies the MCP route's scopes.
+            if token is not None and all(scope_name in token.scopes for scope_name in self.required_scopes):
                 try:
-                    ident = identity_from_claims(getattr(token, "claims", None) or {}, self.daemon.cfg.hosted)
+                    mcp_identity(token, self.cfg.hosted, self.tokens, self.mode, enroll=True)
                 except IdentityError as exc:
                     await HostedRoutes._json(403, {"error": str(exc)})(scope, receive, send)
                     return
-                user = self.daemon.store.get_user(ident.tenant, ident.user)
-                if user and user["status"] == "suspended":
-                    await HostedRoutes._json(403, {"error": "user is suspended"})(scope, receive, send)
-                    return
         await self.app(scope, receive, send)
+
+
+def check_hosted_config(cfg: Config) -> AuthMode:
+    mode = hosted_auth_mode(cfg.hosted)
+    if not cfg.hosted.mcp_path.startswith("/"):
+        raise RuntimeError("[hosted].mcp_path must start with /")
+    if type(cfg.hosted.max_body_bytes) is not int or cfg.hosted.max_body_bytes <= 0:
+        raise RuntimeError("[hosted].max_body_bytes must be a positive integer")
+    return mode
 
 
 def build_app(daemon: "Daemon", cfg: Config, tokens: StoredTokens | None = None, with_mcp: bool = True) -> Any:
@@ -361,12 +481,15 @@ def build_app(daemon: "Daemon", cfg: Config, tokens: StoredTokens | None = None,
 
     from taskparking.admin import AdminAPI, AdminGate, reply
 
+    mode = check_hosted_config(cfg)
     middleware = [Middleware(AdminGate, cfg=cfg.hosted.admin)]
+    if mode is AuthMode.NONE:
+        middleware.insert(0, Middleware(LocalHostedGuard))
     if tokens is None:
         tokens = StoredTokens(daemon.store, daemon.clock.now)
         tokens.import_legacy(cfg.tokens_path)
     paths = {"/api/rpc", "/relay/jobs"}
-    if with_mcp and "tokens" in cfg.hosted.auth.lower():
+    if with_mcp and mode.tokens:
         paths.add(cfg.hosted.mcp_path.rstrip("/"))
     middleware.append(Middleware(AccountTokenGuard, paths=paths, tokens=tokens))
     routes = HostedRoutes(daemon, cfg, tokens).routes()
@@ -381,10 +504,13 @@ def build_app(daemon: "Daemon", cfg: Config, tokens: StoredTokens | None = None,
         routes.extend([Route("/admin", unknown_admin), Route("/admin/{rest:path}", unknown_admin)])
     lifespan = None
     if with_mcp:
-        mcp = build_mcp(daemon, cfg, tokens)
+        mcp = build_mcp(daemon, cfg, tokens, mode)
+        mcp_middleware = []
+        if mode is not AuthMode.NONE:
+            mcp_middleware.append(Middleware(AuthenticatedAccountGuard, cfg=cfg, path=cfg.hosted.mcp_path,
+                                             tokens=tokens, mode=mode, required_scopes=mcp.auth.required_scopes or []))
         mcp_app = mcp.http_app(path=cfg.hosted.mcp_path, stateless_http=cfg.hosted.stateless_http,
-                               middleware=[Middleware(AuthenticatedAccountGuard, daemon=daemon,
-                                                      path=cfg.hosted.mcp_path)])
+                               max_request_body_size=cfg.hosted.max_body_bytes, middleware=mcp_middleware)
         routes.append(Mount("", app=mcp_app))  # last: /mcp, /.well-known/*, /auth/* (FastMCP's own paths)
         # FastMCP's session manager must start with the app (its http_app exposes .lifespan)
         lifespan = getattr(mcp_app, "lifespan", None) or mcp_app.router.lifespan_context
@@ -419,28 +545,23 @@ class HostedServer:
     def base_url(self) -> str:
         if self.cfg.hosted.public_url:
             return self.cfg.hosted.public_url.rstrip("/")
-        return f"http://{self.cfg.hosted.host}:{self.port or self.cfg.hosted.port}"
+        host = self.cfg.hosted.host
+        return f"http://{f'[{host}]' if ':' in host else host}:{self.port or self.cfg.hosted.port}"
 
-    def check(self) -> None:
-        h = self.cfg.hosted
-        if h.auth.strip().lower() == "none" and h.host not in LOCAL_BIND:
-            raise RuntimeError("[hosted].auth = \"none\" is only allowed with host = \"127.0.0.1\"")
-        if not h.mcp_path.startswith("/"):
-            raise RuntimeError("[hosted].mcp_path must start with /")
-        if h.public_url and not (h.public_url.startswith("https://") or h.host in LOCAL_BIND):
-            log.warning("[hosted].public_url is not https; tokens and webhook URLs would travel in clear text")
+    def check(self) -> AuthMode:
+        return check_hosted_config(self.cfg)
 
     async def start(self) -> None:
         import uvicorn
         from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-        self.check()
+        mode = self.check()
         app = build_app(self.daemon, self.cfg, with_mcp=self.with_mcp)
         proxied = ProxyHeadersMiddleware(app, trusted_hosts=os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1,::1"))
 
         async def dispatch(scope, receive, send):
             path = scope.get("path", "")
-            use_proxy = path != "/admin" and not path.startswith("/admin/")
+            use_proxy = mode is not AuthMode.NONE and path != "/admin" and not path.startswith("/admin/")
             await (proxied if use_proxy else app)(scope, receive, send)
 
         config = uvicorn.Config(dispatch, host=self.cfg.hosted.host, port=self.cfg.hosted.port, lifespan="on",

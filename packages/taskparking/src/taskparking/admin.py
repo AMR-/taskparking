@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import ipaddress
-import json
 import logging
 import os
 import re
@@ -21,6 +20,7 @@ from starlette.routing import Route
 from taskparking import models
 from taskparking.config import HostedAdminConfig
 from taskparking.contacts import Contact
+from taskparking.hosted import RequestBodyError, load_json, read_body
 from taskparking.identity import StoredTokens, _hash, bearer, check_remote_tenant, check_user
 from taskparking.models import Parked
 from taskparking.stored_targets import StoredDestination, prepare_target, public_target
@@ -122,15 +122,11 @@ class AdminAPI:
         self.tokens = StoredTokens(self.store, self.now)
 
     async def _body(self, request: Request, allowed: set[str], *, empty: bool = False) -> dict:
-        data = bytearray()
-        async for part in request.stream():
-            if len(data) + len(part) > self.cfg.hosted.max_body_bytes:
-                raise APIError(413, "body too large")
-            data.extend(part)
         try:
-            body = {} if not data and empty else json.loads(data)
-        except ValueError:
-            raise APIError(400, "body must be JSON") from None
+            data = await read_body(request, self.cfg.hosted.max_body_bytes)
+            body = {} if not data and empty else load_json(data)
+        except RequestBodyError as exc:
+            raise APIError(exc.status, str(exc)) from None
         if not isinstance(body, dict) or set(body) - allowed:
             raise APIError(400, "unexpected JSON fields")
         return body
@@ -253,8 +249,8 @@ class AdminAPI:
                 notifier = self.daemon.notifier
                 title = "TaskParking destination test"
                 payload = notifier._payload(contact, p, "test", title, title)
-                ok, detail = await notifier._route({"_stored": dest}, contact, payload)
-                return reply({"ok": ok, "detail": detail}, 200 if ok else 502)
+                delivery = await notifier._route({"_stored": dest}, contact, payload)
+                return reply({"ok": delivery.ok, "detail": delivery.detail}, 200 if delivery.ok else 502)
             waker = TargetWaker(row["name"], {"type": row["type"], "_stored": dest})
             result = await waker.fire(WakeContext(parked=p, outcome=models.DONE, prompt=p.handoff))
             return reply({"ok": True, "status": result["status"]})

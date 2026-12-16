@@ -33,9 +33,9 @@ import time
 from typing import Any
 
 from taskparking.config import expand_env, require_secret
-from taskparking.stored_targets import CHATGPT_API, StoredDestination
+from taskparking.stored_targets import CHATGPT_API, TRIGGER, StoredDestination
 from taskparking.wakers.base import WakeContext, Waker
-from taskparking.wakers.httppost import post_json
+from taskparking.wakers.httppost import PostError, https_base_url, post_json
 from taskparking.wakers.webhook import WebhookWaker
 
 TARGET_TYPES = {"power_automate", "chatgpt", "webhook"}
@@ -116,17 +116,23 @@ class TargetWaker(Waker):
     async def _chatgpt(self, ctx: WakeContext, spec: dict, stored: StoredDestination | None) -> dict[str, Any]:
         p = ctx.parked
         token = spec["token"] if stored else require_secret(spec["token"], f"[targets.{self.name}].token")
+        if not token or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token):
+            raise PostError(f"[targets.{self.name}].token must be a non-empty bearer token without whitespace")
         trigger = str(spec["trigger_id"] if stored else expand_env(spec["trigger_id"]))
-        if not trigger.replace("_", "").isalnum():
+        if not TRIGGER.fullmatch(trigger):
             raise RuntimeError(f"[targets.{self.name}].trigger_id {trigger!r} doesn't look like agtch_...")
-        base = str(spec.get("api_base") or CHATGPT_API).rstrip("/")
+        try:
+            base = https_base_url(spec.get("api_base") or CHATGPT_API, allow_path=True)
+        except ValueError:
+            raise PostError(f"[targets.{self.name}].api_base must be HTTPS without userinfo, query or fragment "
+                            "(HTTP only on loopback)") from None
         body: dict[str, Any] = {"input": ctx.prompt}
         if spec.get("conversation", "park") == "park":
             body["conversation_key"] = f"taskparking-{p.id}"
         headers = {
             "Authorization": f"Bearer {token}",
-            # Same key for retries of the same event; a later event (another outcome) gets a new one.
-            "Idempotency-Key": f"taskparking-{p.id}-{ctx.outcome}",
+            # Keep the original key on retries of a pre-migration park.
+            "Idempotency-Key": f"taskparking-{p.id}-{p.wake_event or ctx.outcome}",
         }
         post = stored.post if stored else post_json
         res = await post(f"{base}/v1/workspace_agents/{trigger}/trigger", body, headers,

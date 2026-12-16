@@ -243,17 +243,25 @@ The installer copies these variables into the service definition:
 and services otherwise get a minimal `PATH` that usually lacks them. If you
 install a new agent CLI somewhere else, re-run `install-service`.
 
-Because those values can include secrets, they are **not** written into the
-world-readable unit file. On Linux they go to
-`~/.taskparking/service.env` (mode 600), referenced with `EnvironmentFile=`;
-on macOS the plist itself is written mode 600. Re-running
-`install-service` rewrites them, so rotate a secret by exporting the new
-value and re-running it.
+Because those values can include secrets, Linux keeps them outside the
+unit definition, in `taskparking.service.env` or
+`taskparking-relay.service.env` alongside the user units under
+`~/.config/systemd/user/` (or `$XDG_CONFIG_HOME/systemd/user/`). Each unit
+reads only its own file. On macOS, the values are in the corresponding plist.
+These files are written atomically with owner-only permissions (mode 600).
+
+To rotate credentials, export the new values and rerun `install-service`
+for the daemon, or `install-service --relay` for the relay. The installer
+reloads the definition and restarts the selected service, including when
+it is already running. On macOS, run it while logged into the desktop.
+If upgrading from a version that used `service.env`, reinstall both
+services you use (or uninstall the unused one), then remove the old
+`service.env` from `TASKPARKING_HOME`; it may still contain old credentials.
 
 If an auto-started daemon is already running when the service starts, the
 service's daemon sees the lock, exits cleanly, and isn't restarted in a
-loop. Run `taskparking stop` once and the service takes over on its next
-start.
+loop. Run `taskparking stop` to stop the auto-started daemon, then rerun
+`install-service` so the managed service takes over immediately.
 
 Where the unit files go:
 
@@ -268,9 +276,13 @@ On Linux, to keep the daemon running while you're logged out:
 ### 5.3 Windows
 
 There's no service installer. Run `taskparking daemon` from Task
-Scheduler at logon, or rely on auto-start. The front and daemon use a
-loopback TCP port instead of a Unix socket. Desktop notifications use a
-PowerShell toast.
+Scheduler at logon under the same Windows account as the front, or rely
+on auto-start. The front and daemon authenticate each other before
+sending requests over loopback TCP. `daemon.port` holds the endpoint and
+a per-start key encrypted for that Windows account using DPAPI. When
+upgrading from older versions, stop the old daemon before updating and
+restart both the daemon and front so they use the same IPC protocol.
+Desktop notifications use a PowerShell toast.
 
 ### 5.3a WSL2
 
@@ -447,15 +459,17 @@ happened.
 
 ### 8.2 `command`: resume the agent's own session
 
-This runs the originating agent headlessly, continuing the same session,
-with a short prompt telling it to call `resume`. Default templates (verified
-2026-12-03; re-verify when you upgrade an agent):
+This runs the originating agent headlessly with a short prompt telling it
+to call `resume`. An explicit session ID or one found for the recorded
+project allows the waker to continue that session. Without one, the default
+starts a fresh run in the recorded project; if the directory is also
+unknown, use `notify` or supply a session ID. Default templates:
 
 | agent | with a session id | without one |
 |---|---|---|
-| Claude Code | `claude --print --resume {session} {prompt}` | `claude --print --continue {prompt}` |
-| Codex | `codex exec -C {cwd} resume {session} {prompt}` | `codex exec -C {cwd} resume --last {prompt}` |
-| OpenCode | `opencode run --session {session} {prompt}` | `opencode run --continue {prompt}` |
+| Claude Code | `claude --print --resume {session} {prompt}` | `claude --print {prompt}` |
+| Codex | `codex exec -C {cwd} resume {session} {prompt}` | `codex exec -C {cwd} {prompt}` |
+| OpenCode | `opencode run --session {session} {prompt}` | `opencode run {prompt}` |
 
 Override any of them in `[wakers.command]` using the keys `claude`,
 `claude_no_session`, `codex`, `codex_no_session`, `opencode`,
@@ -465,6 +479,8 @@ re-parsed by a shell, so the prompt can't inject commands. Session ids and
 agent names are also validated when a park is created (letters, digits,
 `. _ : -`, never starting with `-`), so a session id can't smuggle in a
 flag such as `--dangerously-skip-permissions`.
+If you previously copied a `_no_session` template with `--continue` or
+`resume --last`, remove the override or update it to start a fresh run.
 
 Each run's output goes to `~/.taskparking/wakes/<parked_id>-<time>.log`.
 The daemon waits up to `grace_seconds` (3) during startup before moving
@@ -557,18 +573,19 @@ The outbound webhook waker applies the same rule to `[wakers.webhook].secret`.
 | request | effect |
 |---|---|
 | `POST /webhook/<token>` with a JSON body | park completes with outcome `done`; the body becomes the result |
-| `POST /webhook/<token>?outcome=failed` | park completes with outcome `failed` |
+| unsigned, token-only `POST /webhook/<token>?outcome=failed` | park completes with outcome `failed`; signed POSTs must report failure in the body |
 | body `{"status": "done", "result": X}` | ticket-convention callback ([SERVER_CONVENTION.md](SERVER_CONVENTION.md#level-3-push-completion)): park completes with result `X` |
 | body `{"status": "failed", "error": "…"}` | park completes with outcome `failed` |
 | either of the above with `ticket_id` and/or `continuation` (convention v1.1) | unwrapped the same way |
 | empty body | result is `null` |
-| signed MCP Events delivery (headers `webhook-id`, `webhook-timestamp`, `webhook-signature`), body an event `{eventId, name, timestamp, data, cursor?}` | checked against the park's own `whsec_` secret (the `webhook_secret` / `callback` in the park reply). A `ticket.finished` event's `data` is unwrapped like a ticket callback; any other event becomes the result as is |
+| signed MCP Events delivery (headers `webhook-id`, `webhook-timestamp`, `webhook-signature`), body an event `{eventId, name, timestamp, data, cursor?}` | checked against the park's own `whsec_` secret (the `webhook_secret` / `callback` in the park reply). Subscribed event parks require this signature and preserve the occurrence; plain webhook parks unwrap a `ticket.finished` callback |
 | signed `{"type": "verification", "challenge": "…"}` | answered `200 {"challenge": "…"}` (an Events server checking the URL before delivering) |
 | signed `{"type": "gap", …}` / `{"type": "terminated", "error": …}` | acknowledged / park fails with the error |
 | `GET /healthz` | `200 {"ok": true}` |
 | `GET /.well-known/mcp-webhook-receiver.json` | `200 {"receivers": ["/webhook/"]}` (MCP Events receiver document) |
 
-Responses: `200` completed · `400` invalid JSON · `401` bad or missing
+Responses: `200` accepted (the result is stored and the wake claimed; use
+`resume` to check delivery) · `400` invalid JSON · `401` bad or missing
 signature (when `secret` is set, or a signed delivery that doesn't verify
 or is over 5 minutes old) · `404` unknown token · `405` wrong method ·
 `409` already completed, cancelled or expired · `410` a signed delivery to
@@ -655,9 +672,8 @@ Everything lives under `TASKPARKING_HOME` (default `~/.taskparking`):
 |---|---|
 | `config.toml` | your config (optional) |
 | `parked.sqlite` | default store for parks, hosted accounts, hashed API tokens, and managed destinations. Back it up if this data matters. |
-| `daemon.sock` / `daemon.port` | front ↔ daemon socket |
-| `daemon.lock` | single-daemon lock (an OS file lock, released automatically if the daemon dies) |
-| `service.env` | environment for the systemd service, mode 600 (Linux, after `install-service`) |
+| `daemon.sock` / `daemon.port` | Unix socket / Windows DPAPI-protected TCP endpoint |
+| `daemon.lock` | OS file lock held for the daemon lifetime; file contents are PID metadata |
 | `daemon.log` | daemon log for auto-started daemons and macOS launchd services |
 | `wakes/*.log` | output of each command-waker run |
 | `contacts.yaml` | your contacts, if `[notify].contacts_file` points here ([NOTIFICATIONS.md](NOTIFICATIONS.md)) |
@@ -705,6 +721,7 @@ rm -rf ~/.taskparking                     # deletes all parks
 | Park in `blocked_auth` | daemon couldn't spawn or authenticate to the upstream | §7.4 |
 | Park `done` but the agent never resumed | the waker may only notify, or the wake command may have exited without doing the handoff work | check the configured waker and read `wakes/<id>-*.log` if a command ran |
 | Park `wake_failed` | waker raised | read `last_error`, fix, `taskparking retry-wake <id>` |
+| Park `wake_uncertain` | delivery interrupted after the wake was claimed | check the destination; use `resume` to recover the result without sending another wake |
 | Command waker: "origin agent unknown" | front couldn't identify the agent | run `taskparking whoami` from the agent's shell tool; pass `origin_agent` to `park` |
 | Command waker: `claude`/`codex` not found | service `PATH` lacks the CLI | re-run `install-service` from a shell where `which claude` works |
 | Resumed Claude Code session stalls | it hit a permission prompt in `--print` mode | allow the needed tools in project settings (§8.2) |
@@ -726,10 +743,9 @@ rm -rf ~/.taskparking                     # deletes all parks
   with that in mind.
 - **Secrets stay references.** Upstream env vars and headers are read from
   host configs or `${VAR}` at connection time, held in daemon memory, and
-  never written to the store or logs. `discover` and `parking_status` show
-  env and header *names* only, strip URL query strings, and redact
-  arguments that follow flags like `--token` or `--api-key`. The one place
-  values are written is the service environment file (§5.2), mode 600.
+  never written to the store. `discover` and `parking_status` show only
+  the name, transport and source, without URLs, commands or arguments. `install-service`
+  can persist environment values in owner-only service files (§5.2).
 - **Project configs are trusted.** The daemon runs stdio servers listed in a
   project's `.mcp.json` or `opencode.json` when a park made in that
   directory names them, without the approval prompt your agent may show
@@ -740,8 +756,8 @@ rm -rf ~/.taskparking                     # deletes all parks
   empty stops the receiver from starting (§9.1).
 - **Handoff notes are scanned** for common credential patterns and
   rejected if one matches. That's a backstop, not a guarantee.
-- **The local socket** is created mode 600 and `~/.taskparking/` mode 700.
-  Anyone who can run commands as you can still use it.
+- **Local IPC** uses a mode-600 Unix socket or an authenticated Windows
+  loopback connection. Processes that can run as your account can still use it.
 - **Origin fields are validated.** Session ids and agent names that reach the
   command waker are checked against a strict pattern, so a model (or an
   injected upstream result steering a model) can't turn them into CLI flags.

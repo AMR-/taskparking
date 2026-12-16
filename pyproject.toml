@@ -22,5 +22,7 @@ taskparking = { workspace = true }
 taskparking-server = { workspace = true }
 
 [tool.pytest.ini_options]
+required_plugins = ["pytest-asyncio>=0.24"]
 asyncio_mode = "auto"
-testpaths = ["packages/taskparking/tests", "packages/taskparking-server/tests"]
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["packages/taskparking/tests", "packages/taskparking-server/tests", "examples/agent_guide/tests", "examples/smoke/tests"]

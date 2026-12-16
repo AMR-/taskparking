@@ -10,7 +10,6 @@ import re
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 from taskparking_server.callbacks import CallbackRejected, post_public_https, validate_public_https
@@ -76,13 +75,18 @@ async def prepare_target(cfg: HostedTargetsConfig, tenant: str, user_id: str | N
     url = spec.get("api_base", CHATGPT_API) if typ == "chatgpt" else spec.get("url")
     if not url:
         raise ValueError("destination spec needs url")
+    from taskparking.wakers.httppost import absolute_http_url
+
+    try:
+        parts = absolute_http_url(url)
+    except ValueError:
+        raise ValueError("invalid destination URL") from None
+    if typ == "chatgpt" and "?" in url:
+        raise ValueError("api_base cannot contain a query")
     try:
         await asyncio.wait_for(asyncio.to_thread(validate_public_https, url, _hosts(cfg, typ)), TIMEOUT)
     except (CallbackRejected, OSError, TimeoutError):
         raise ValueError("destination must resolve to allowed public HTTPS addresses") from None
-    parts = urlsplit(url)
-    if typ == "chatgpt" and parts.query:
-        raise ValueError("api_base cannot contain a query")
     # Treat custom paths and queries as capabilities, even when no explicit secret was supplied.
     safe_spec = dict(spec)
     private = {}

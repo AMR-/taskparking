@@ -89,12 +89,16 @@ def _epoch(v: Any) -> float | None:
         return None
 
 
-def _occurrence(e: Any) -> dict[str, Any]:
+def event_result(e: Any, *, truncated: bool = False) -> dict[str, Any]:
+    """Keep the occurrence intact; ticket status belongs to its data, not to the event park."""
     if hasattr(e, "model_dump"):
         d = e.model_dump(by_alias=True, mode="json", exclude_none=True)
     else:
-        d = dict(e)
-    return {k: d[k] for k in ("eventId", "name", "timestamp", "data", "_meta") if k in d}
+        d = e
+    result = {k: d[k] for k in ("eventId", "name", "timestamp", "data", "_meta", "cursor") if d.get(k) is not None}
+    if truncated:
+        result["note"] = "events may have been missed before this one (the server reported a gap)"
+    return result
 
 
 async def delivery_modes(client: Any, name: str) -> list[str]:
@@ -119,7 +123,7 @@ async def poll(client: Any, name: str, arguments: dict[str, Any] | None, cursor:
         r = await api.poll_events_mcp(client, name, arguments or None, cursor=cursor, max_events=max_events)
     except Exception as e:  # noqa: BLE001
         raise _translate(e, f"events/poll {name}") from e
-    return PollResult(events=[_occurrence(e) for e in r.events], cursor=r.cursor, truncated=bool(r.truncated),
+    return PollResult(events=[event_result(e) for e in r.events], cursor=r.cursor, truncated=bool(r.truncated),
                       has_more=bool(r.has_more),
                       next_poll_s=(r.next_poll_ms / 1000.0) if r.next_poll_ms else None)
 

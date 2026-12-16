@@ -13,7 +13,7 @@ from taskparking import __version__
 from taskparking.config import Config, load_config
 from taskparking.daemon import connect
 from taskparking.instructions import INSTRUCTIONS, RESUME_PROMPT
-from taskparking.ipc import DaemonUnavailable, IpcClient, IpcError
+from taskparking.ipc import DaemonUnavailable, IpcError
 from taskparking.remote import RemoteClient, RemoteError, machine_id
 from taskparking.wakers import sessions
 
@@ -35,7 +35,6 @@ def build_server(cfg: Config | None = None):
 
     cfg = cfg or load_config()
     mcp = FastMCP("taskparking", instructions=INSTRUCTIONS, version=__version__)
-    state: dict[str, IpcClient | None] = {"ipc": None}
     remote = cfg.remote.url is not None
     machine = machine_id(cfg) if remote else None
     # Remote mode: an agent's "command" waker becomes a wake through this machine's relay.
@@ -51,11 +50,12 @@ def build_server(cfg: Config | None = None):
             except RemoteError as e:
                 raise ToolError(f"hosted TaskParking ({cfg.remote.url}): {e}") from e
         try:
-            if state["ipc"] is None:
-                state["ipc"] = await connect(cfg)
-            return await state["ipc"].call(method, **params)  # type: ignore[union-attr]
+            client = await connect(cfg)
+            try:
+                return await client.call(method, **params)
+            finally:
+                await client.close()
         except DaemonUnavailable as e:
-            state["ipc"] = None
             raise ToolError(f"TaskParking daemon unavailable: {e}") from e
         except IpcError as e:
             raise ToolError(str(e)) from e
@@ -95,8 +95,9 @@ def build_server(cfg: Config | None = None):
     ) -> dict[str, Any]:
         """Call a tool on an upstream MCP server with the Tasks extension declared on your behalf.
 
-        Returns {"result": ...} if it finishes within inline_wait_s, otherwise parks it (needs `handoff`)
-        and returns {"parked": true, "parked_id": ...}. Use for servers that only speak MCP Tasks.
+        Returns an inline result or, with a handoff, a park ID. If the task
+        started but could not be parked, pass the returned `wait_on` to `park`;
+        do not call the upstream tool again.
         """
         return await rpc("call", server=server, tool=tool, args=args or {}, handoff=handoff,
                          origin=origin(), waker=waker or default_waker, inline_wait_s=inline_wait_s)
@@ -113,7 +114,7 @@ def build_server(cfg: Config | None = None):
 
     @mcp.tool
     async def park_note(parked_id: str, handoff: str) -> dict[str, Any]:
-        """Replace the handoff note of an existing park (e.g. after `call` parked without one)."""
+        """Replace the handoff note of an existing park."""
         return await rpc("park_note", parked_id=parked_id, handoff=handoff)
 
     @mcp.tool

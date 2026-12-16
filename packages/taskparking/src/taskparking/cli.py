@@ -24,18 +24,48 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from taskparking import __version__
-from taskparking.config import config_path, load_config
+from taskparking.config import ConfigError, config_path, load_config
 from taskparking.ipc import DaemonUnavailable, IpcError
 
 
 def _print(x: Any) -> None:
     print(json.dumps(x, indent=2, default=str))
+
+
+class InvalidJsonArgument(ValueError):
+    pass
+
+
+def _reject_json_constant(_: str) -> None:
+    raise ValueError("JSON numbers must be finite")
+
+
+def _finite_json_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("JSON numbers must be finite")
+    return value
+
+
+def _json_argument(raw: str, key: str, *, object_only: bool = False) -> Any:
+    try:
+        value = json.loads(raw, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
+    except json.JSONDecodeError as e:
+        raise InvalidJsonArgument(f"{key}: invalid JSON at line {e.lineno}, column {e.colno}: {e.msg}") from None
+    except ValueError:
+        raise InvalidJsonArgument(f"{key}: JSON numbers must be finite and within supported limits") from None
+    except RecursionError:
+        raise InvalidJsonArgument(f"{key}: JSON exceeds the supported nesting limit") from None
+    if object_only and not isinstance(value, dict):
+        raise InvalidJsonArgument(f"{key}: expected a JSON object")
+    return value
 
 
 async def _rpc(method: str, auto_start: bool = True, **params: Any) -> Any:
@@ -121,7 +151,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="also check the optional v1.1 continuation field")
     cs.add_argument("--json", action="store_true")
 
-    a = ap.parse_args(argv)
+    try:
+        return _run(ap.parse_args(argv))
+    except InvalidJsonArgument as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+def _run(a: argparse.Namespace) -> int:
     cmd = a.cmd or "serve"
 
     if cmd == "serve":
@@ -165,10 +205,11 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "relay":
         return _relay(a)
     if cmd == "check-server":
+        args = _json_argument(a.args, "--args", object_only=True)
         from taskparking.conformance import check_server
 
         try:
-            report = asyncio.run(check_server(a.target, a.start, json.loads(a.args), check_tool=a.check,
+            report = asyncio.run(check_server(a.target, a.start, args, check_tool=a.check,
                                               cancel_tool=a.cancel, timeout_s=a.timeout, skip_cancel=a.skip_cancel,
                                               check_continuation=a.continuation))
         except Exception as e:  # noqa: BLE001 — connection / argument problems
@@ -220,9 +261,11 @@ def main(argv: list[str] | None = None) -> int:
         elif cmd == "retry-wake":
             _print(asyncio.run(_rpc("retry_wake", parked_id=a.parked_id)))
         elif cmd == "answer":
-            _print(asyncio.run(_rpc("answer", parked_id=a.parked_id, responses=json.loads(a.responses))))
+            responses = _json_argument(a.responses, "responses", object_only=True)
+            _print(asyncio.run(_rpc("answer", parked_id=a.parked_id, responses=responses)))
         elif cmd == "webhook-deliver":
-            _print(asyncio.run(_rpc("deliver_webhook", token=a.token, payload=json.loads(a.payload), failed=a.failed)))
+            payload = _json_argument(a.payload, "payload")
+            _print(asyncio.run(_rpc("deliver_webhook", token=a.token, payload=payload, failed=a.failed)))
         elif cmd == "stop":
             _print(asyncio.run(_rpc("shutdown", auto_start=False)))
     except DaemonUnavailable as e:

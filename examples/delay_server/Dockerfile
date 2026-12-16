@@ -1,6 +1,6 @@
-# Hostable delay-server. Build from the repository root:
+# Local delay-server image. Build from the repository root:
 #   docker build -f examples/delay_server/Dockerfile -t delay-server .
-#   docker run -p 8080:8080 -v delay-data:/data delay-server
+#   docker run --network host -v delay-data:/data delay-server  # Linux
 FROM python:3.12-slim
 
 RUN pip install --no-cache-dir uv
@@ -11,7 +11,7 @@ COPY packages/taskparking-server /app/packages/taskparking-server
 COPY examples/delay_server/server.py /app/server.py
 RUN uv pip install --system --no-cache /app/packages/taskparking-server
 
-ENV HOST=0.0.0.0 PORT=8080 DELAY_DB=/data/delay-tickets.sqlite MAX_DELAY_S=86400 MAX_PENDING=1000 \
+ENV HOST=127.0.0.1 PORT=8080 DELAY_DB=/data/delay-tickets.sqlite MAX_DELAY_S=86400 MAX_PENDING=1000 \
     DELAY_CALLBACKS=strict
 VOLUME ["/data"]
 EXPOSE 8080

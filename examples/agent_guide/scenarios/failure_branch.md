@@ -23,7 +23,7 @@ asyncio.run(m())" T-xxxxxxxx
 
 > Start a 600-second delay on delay-server with payload `{"approval": "granted"}`
 > and park it. In the note's failure branch, say: write `./approval.txt`
-> containing the word DENIED and tell me the request failed. Stop. When
+> containing only `DENIED` and tell me the request failed. Stop. When
 > resumed, follow the note.
 
 ## Expected
@@ -35,6 +35,5 @@ asyncio.run(m())" T-xxxxxxxx
 
 ## Check
 
-```bash
-uv run python examples/agent_guide/check.py --scenario failure_branch --since 15m --work-dir .
-```
+Use the [scenario checker](../README.md#running-a-scenario) with `--scenario failure_branch`,
+the reported park ID, and the original project path.

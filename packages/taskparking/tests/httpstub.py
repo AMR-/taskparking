@@ -9,7 +9,7 @@ from typing import Any
 
 
 class Stub:
-    def __init__(self, responses: list[tuple[int, Any]] | None = None):
+    def __init__(self, responses: list[tuple[int, Any] | tuple[int, Any, dict[str, str]]] | None = None):
         self.requests: list[dict[str, Any]] = []
         self.responses = list(responses or [])
         stub = self
@@ -24,13 +24,18 @@ class Stub:
                     body = raw.decode()
                 stub.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
                                       "raw": raw, "json": body})
-                code, out = stub.responses.pop(0) if stub.responses else (200, {"ok": True})
+                code, out, *headers = stub.responses.pop(0) if stub.responses else (200, {"ok": True})
                 data = json.dumps(out).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                if headers:
+                    for k, v in headers[0].items():
+                        self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(data)
+
+            do_GET = do_POST
 
             def log_message(self, *a):  # quiet
                 pass

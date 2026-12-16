@@ -21,6 +21,5 @@
 
 ## Check
 
-```bash
-uv run python examples/agent_guide/check.py --scenario timer_park --since 15m
-```
+Use the [scenario checker](../README.md#running-a-scenario) with `--scenario timer_park`,
+the reported park ID, and the original project path.

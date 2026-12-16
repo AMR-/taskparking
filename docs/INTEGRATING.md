@@ -251,7 +251,7 @@ in `~/.taskparking/config.toml`:
 ```toml
 [wakers.command]
 codex = 'codex exec --profile parker -C {cwd} resume {session} {prompt}'
-codex_no_session = 'codex exec --profile parker -C {cwd} resume --last {prompt}'
+codex_no_session = 'codex exec --profile parker -C {cwd} {prompt}'
 ```
 
 (Check the flag position with `codex exec --help` on your version.)
@@ -313,7 +313,7 @@ For automatic resumes, add the agent to the template in
 ```toml
 [wakers.command]
 opencode = 'opencode run --agent parker --session {session} {prompt}'
-opencode_no_session = 'opencode run --agent parker --continue {prompt}'
+opencode_no_session = 'opencode run --agent parker {prompt}'
 ```
 
 #### Which parts are per-agent
@@ -388,11 +388,27 @@ In any project:
 
 1. Ask the agent to call `parking_status`. You should see its own name
    under `origin.agent` and a `session_id`.
-2. Run the [`ticket_park` scenario](../examples/agent_guide/scenarios/ticket_park.md)
-   against a delay-server (local: `uv --directory $TP run python $TP/examples/delay_server/server.py`,
-   then `claude mcp add --scope user --transport http delay-server http://127.0.0.1:8080/mcp`).
-3. Quit, wait for the wake, resume, and grade it with
-   `uv --directory $TP run python $TP/examples/agent_guide/check.py --scenario ticket_park --work-dir .`.
+2. From the agent's project, save its absolute path and the run's start time
+   before launching the [`ticket_park` scenario](../examples/agent_guide/scenarios/ticket_park.md).
+   Follow the [scenario setup](../examples/agent_guide/README.md#setup) for the delay server.
+   Use a local SQLite daemon and a test project without an old `order.json`.
+
+   ```bash
+   WORK_DIR=$(pwd -P)
+   STARTED_AT=$(date +%s)
+   ```
+
+3. Keep the park ID reported by the agent. Quit, wait for the wake, resume,
+   then check the recorded result and fresh output file (replace the sample ID):
+
+   ```bash
+   uv --project "$TP" run python "$TP/examples/agent_guide/check.py" \
+     --scenario ticket_park --started-at "$STARTED_AT" \
+     --work-dir "$WORK_DIR" --park-id P-0123abcd
+   ```
+
+   Separately review the transcript for the expected tool calls, when the
+   agent stopped, and what it did after resuming.
 
 ## Sharing with a team
 

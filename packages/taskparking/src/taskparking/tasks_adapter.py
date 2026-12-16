@@ -7,25 +7,20 @@ Follows the official Tasks extension (io.modelcontextprotocol/tasks, SEP-2663):
   - the task's `ttlMs` (TaskPoll.ttl_s, from `createdAt`) caps how long a park
     waits, since servers may discard tasks after it.
 
-Two reasons for the boundary:
-  - the official MCP Python SDK may grow Tasks client support (python-sdk
-    #3226); swapping implementations then touches only this file.
-  - FastMCP's public client API (call_tool_task -> ToolTask) has no way to rebuild
-    a handle from a task id, and answers input only through a client-wide
-    elicitation handler. For those two cases this file sends the requests exactly
-    the way fastmcp_tasks itself does, read from its source (fastmcp_tasks/client.py:
-    `_send_get`, `_send_update`, `_send_cancel`, unchanged from v4.0.0 to v4.2.7):
-    the request models from `fastmcp_tasks.client_models` (listed in its __all__)
-    sent with `Client.session.send_request`. Nothing here tries alternative APIs.
+FastMCP 4.2's ToolTask API cannot rebuild a handle from an ID or submit answers
+from an independent caller. Use the same typed requests as
+fastmcp_tasks/client.py (`_send_get`, `_send_update`, `_send_cancel`) through
+`Client.session.send_request`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from collections.abc import Awaitable, Callable
 from typing import Any
 
-from taskparking.upstream import UpstreamError, normalize_result
+from taskparking.upstream import UpstreamError, UpstreamToolError, monitor_session, normalize_result
 
 WORKING = "working"
 INPUT_REQUIRED = "input_required"
@@ -112,9 +107,9 @@ async def poll(handle: Any) -> TaskPoll:
     if status == COMPLETED:
         try:
             res = await handle.result()
-        except Exception as e:  # noqa: BLE001
+            value = res.data if isinstance(res, _Value) else normalize_result(res)
+        except UpstreamToolError as e:
             return TaskPoll(status=FAILED, message=f"{type(e).__name__}: {e}", **hints)
-        value = res.data if isinstance(res, _Value) else normalize_result(res)
         return TaskPoll(status=COMPLETED, message=message, result=value, **hints)
     if status == INPUT_REQUIRED:
         reqs = _field(st, "input_requests", "inputRequests")
@@ -158,21 +153,23 @@ def _wire() -> tuple[Any, Any]:
 
 
 async def answer(client: Any, task_id: str, responses: dict[str, Any]) -> None:
-    """Send the agent's answers to a task in input_required: one `tasks/update`.
+    await prepare_answer(client, task_id, responses)()
 
-    FastMCP answers input only through a client-wide elicitation handler while it drives a
-    task (ToolTask.result()); the daemon has no model, so the agent answers later instead.
-    This mirrors fastmcp_tasks/client.py `_send_update`: UpdateTaskRequest(params=
-    UpdateTaskRequestParams(task_id, input_responses)) sent with result type mcp_types.Result.
-    Each response is an ElicitResult-shaped dict, as `_answer_input_requests` builds them.
-    """
+
+def prepare_answer(client: Any, task_id: str, responses: dict[str, Any]) -> Callable[[], Awaitable[None]]:
+    """Validate/build `tasks/update` without sending it; callers can claim its delivery separately."""
     responses = normalize_responses(responses)
     try:
         cm, mt = _wire()
     except ImportError as e:
         raise AnswerUnsupported(f"cannot send input to task {task_id}: fastmcp-tasks is not installed ({e})") from e
     request = cm.UpdateTaskRequest(params=cm.UpdateTaskRequestParams(task_id=task_id, input_responses=responses))
-    await client.session.send_request(request, mt.Result)
+    session = client.session
+
+    async def send() -> None:
+        await monitor_session(client, session.send_request(request, mt.Result))
+
+    return send
 
 
 class TaskRef:
@@ -192,7 +189,7 @@ class TaskRef:
     async def status(self) -> Any:
         cm, _ = _wire()
         request = cm.GetTaskRequest(params=cm.GetTaskRequestParams(task_id=self.task_id))
-        self._last = await self.client.session.send_request(request, cm.ClientGetTaskResult)
+        self._last = await monitor_session(self.client, self.client.session.send_request(request, cm.ClientGetTaskResult))
         return self._last
 
     async def result(self) -> _Value:
@@ -207,7 +204,7 @@ class TaskRef:
     async def cancel(self) -> None:
         cm, mt = _wire()
         request = cm.CancelTaskRequest(params=cm.CancelTaskRequestParams(task_id=self.task_id))
-        await self.client.session.send_request(request, mt.Result)
+        await monitor_session(self.client, self.client.session.send_request(request, mt.Result))
 
 
 async def reattach(client: Any, task_id: str) -> TaskRef:
@@ -225,8 +222,6 @@ async def reattach(client: Any, task_id: str) -> TaskRef:
 def tool_result_value(res: Any) -> Any:
     """The value of a CallToolResult carried inline in a tasks/get response (model or dict).
     Raises UpstreamToolError for isError results, like normalize_result."""
-    from taskparking.upstream import UpstreamToolError
-
     if res is None:
         return None
     if not isinstance(res, dict) and hasattr(res, "model_dump"):
@@ -237,7 +232,7 @@ def tool_result_value(res: Any) -> Any:
         texts = [c.get("text", "") for c in res.get("content") or [] if isinstance(c, dict)]
         raise UpstreamToolError("upstream tool error: " + " ".join(t for t in texts if t))
     sc = res.get("structuredContent", res.get("structured_content"))
-    if sc:
+    if sc is not None:
         return sc["result"] if isinstance(sc, dict) and set(sc) == {"result"} else sc
     texts = [c.get("text") for c in res.get("content") or [] if isinstance(c, dict) and c.get("text") is not None]
     if texts:

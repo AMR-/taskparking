@@ -1,9 +1,10 @@
-"""Ticket convention v1.1: the optional `continuation` field."""
+"""Ticket convention: the optional `continuation` field."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+from typing import get_origin
 
 import pytest
 
@@ -21,6 +22,7 @@ class EchoServer(FakeServer):
         if tool == "start_job" and "continuation" in args:
             res = await super().call(tool, {k: v for k, v in args.items() if k != "continuation"})
             self.tickets[res.data["ticket_id"]]["continuation"] = args["continuation"]
+            res.data["continuation"] = args["continuation"]
             return res
         res = await super().call(tool, args)
         t = self.tickets.get(args.get("ticket_id", ""))
@@ -36,11 +38,17 @@ async def _check(server, **kw):
 async def test_checker_continuation_pass_and_fail():
     r = await _check(EchoServer(), check_continuation=True)
     got = {c.name: c.status for c in r.checks if c.level == 0}
-    assert got == {"start accepts continuation": PASS, "check returns continuation verbatim": PASS}
+    assert got == {
+        "start accepts continuation": PASS,
+        "start returns continuation verbatim": PASS,
+        "check returns continuation verbatim": PASS,
+    }
     assert r.passed and r.level >= 1
 
     r = await _check(FakeServer(), check_continuation=True)
-    assert {c.name: c.status for c in r.checks if c.level == 0}["check returns continuation verbatim"] == FAIL
+    got = {c.name: c.status for c in r.checks if c.level == 0}
+    assert got["start returns continuation verbatim"] == FAIL
+    assert got["check returns continuation verbatim"] == FAIL
     assert not r.passed and r.level >= 1  # optional checks never lower the level
     r = await _check(FakeServer())
     assert not [c for c in r.checks if c.level == 0] and r.passed
@@ -86,8 +94,10 @@ async def test_parkable_start_accepts_and_check_returns_continuation():
     # v1.2 also adds the level 3 callback arguments (see test_callbacks_events.py in taskparking-server)
     assert list(params) == ["x", "y", "continuation", "callback_url", "callback_secret"]
     assert all(params[n].default is None for n in ("continuation", "callback_url", "callback_secret"))
-    assert "continuation" in start.__annotations__ and start.__annotations__["return"] is dict
+    assert "continuation" in start.__annotations__
+    assert get_origin(inspect.signature(start).return_annotation) is dict
     out = await start(x=1, continuation="resume me")
+    assert out["continuation"] == "resume me"
     for _ in range(50):
         if pk.store.get(out["ticket_id"]).status != "pending":
             break

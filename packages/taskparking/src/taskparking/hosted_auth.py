@@ -4,7 +4,7 @@
   tokens        API tokens from `taskparking token create` (laptops, Copilot Studio "API key" auth)
   oidc          the company's identity provider ([hosted.oidc] provider = azure | oidc | remote)
   tokens+oidc   both: FastMCP MultiAuth with the identity provider as the OAuth server
-  none          no sign-in; refused unless bound to 127.0.0.1 (local testing only)
+  none          no MCP sign-in; direct loopback development only, without a public URL
 
 Our own routes (/api/rpc, /relay/*) are outside FastMCP's auth middleware and
 accept API tokens only; see hosted.py.
@@ -15,10 +15,46 @@ AzureProvider / OIDCProxy / RemoteAuthProvider. test_hosted_mcp.py exercises it.
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any
 
-from taskparking.config import Config, expand_env
-from taskparking.identity import AccessDenied, Identity, StoredTokens
+from taskparking.config import Config, HostedConfig, expand_env
+from taskparking.identity import TOKEN_PREFIX, AccessDenied, Identity, StoredTokens, identity_from_claims
+from taskparking.wakers.httppost import LOCAL_HOSTS, https_base_url
+
+
+class AuthMode(Enum):
+    TOKENS = "tokens"
+    OIDC = "oidc"
+    BOTH = "tokens+oidc"
+    NONE = "none"
+
+    @property
+    def tokens(self) -> bool:
+        return self in (self.TOKENS, self.BOTH)
+
+    @property
+    def oidc(self) -> bool:
+        return self in (self.OIDC, self.BOTH)
+
+
+def hosted_auth_mode(hosted: HostedConfig) -> AuthMode:
+    raw = hosted.auth
+    normalized = "+".join(part.strip() for part in raw.lower().split("+")) if isinstance(raw, str) else ""
+    if normalized == "oidc+tokens":
+        normalized = "tokens+oidc"
+    try:
+        mode = AuthMode(normalized)
+    except ValueError:
+        raise RuntimeError("[hosted].auth must be tokens, oidc, tokens+oidc or none") from None
+    if mode is AuthMode.NONE and (hosted.host not in LOCAL_HOSTS or hosted.public_url is not None):
+        raise RuntimeError('[hosted].auth = "none" is only allowed with a loopback host and no public_url')
+    if hosted.public_url is not None:
+        try:
+            https_base_url(hosted.public_url)
+        except ValueError:
+            raise RuntimeError("[hosted].public_url must be an HTTPS origin (HTTP only on loopback)") from None
+    return mode
 
 
 def _fastmcp_auth_base() -> tuple[Any, Any]:
@@ -34,7 +70,7 @@ def token_claims(ident: Identity) -> dict[str, Any]:
             "sub": f"{ident.tenant}:{ident.user}"}
 
 
-def make_token_verifier(tokens: StoredTokens, cfg: Config) -> Any:
+def make_token_verifier(tokens: StoredTokens, cfg: Config, required_scopes: list[str]) -> Any:
     TokenVerifier, AccessToken = _fastmcp_auth_base()
 
     class TaskParkingTokens(TokenVerifier):  # type: ignore[misc, valid-type]
@@ -55,7 +91,7 @@ def make_token_verifier(tokens: StoredTokens, cfg: Config) -> Any:
                 return None
             if ident is None:
                 return None
-            return AccessToken(token=token, client_id=f"taskparking:{ident.tenant}:{ident.user}", scopes=[],
+            return AccessToken(token=token, client_id=f"taskparking:{ident.tenant}:{ident.user}", scopes=required_scopes,
                                expires_at=None, claims=token_claims(ident))
 
     return TaskParkingTokens()
@@ -88,17 +124,31 @@ def make_oidc_provider(cfg: Config) -> Any:
     raise RuntimeError(f"[hosted.oidc].provider must be azure, oidc or remote, not {provider!r}")
 
 
-def build_auth(cfg: Config, tokens: StoredTokens) -> Any:
-    mode = cfg.hosted.auth.replace(" ", "").lower()
-    if mode == "none":
+def build_auth(cfg: Config, tokens: StoredTokens, mode: AuthMode | None = None) -> Any:
+    if mode is None:
+        mode = hosted_auth_mode(cfg.hosted)
+    if mode is AuthMode.NONE:
         return None
-    parts = set(mode.split("+"))
-    if not parts <= {"tokens", "oidc"}:
-        raise RuntimeError(f"[hosted].auth must be tokens, oidc, tokens+oidc or none, not {cfg.hosted.auth!r}")
-    verifier = make_token_verifier(tokens, cfg) if "tokens" in parts else None
-    server = make_oidc_provider(cfg) if "oidc" in parts else None
+    server = make_oidc_provider(cfg) if mode.oidc else None
+    # MultiAuth uses its OAuth provider's scopes at the MCP route for both credential types.
+    # A TaskParking API token already grants MCP access in combined mode, independently of OIDC.
+    scopes = server.required_scopes if server is not None else []
+    verifier = make_token_verifier(tokens, cfg, list(scopes or ())) if mode.tokens else None
     if server is not None and verifier is not None:
         from fastmcp.server.auth import MultiAuth  # type: ignore
 
         return MultiAuth(server=server, verifiers={"taskparking-tokens": verifier})
     return server or verifier
+
+
+def mcp_identity(access_token: Any, hosted: HostedConfig, tokens: StoredTokens, mode: AuthMode,
+                 *, enroll: bool = False) -> Identity:
+    if mode.tokens and access_token.token.startswith(TOKEN_PREFIX):
+        verified = tokens.verify(access_token.token, record_use=False)
+        if verified is None:
+            raise AccessDenied("API token is no longer active")
+        return verified
+    if not mode.oidc:
+        raise AccessDenied("not signed in")
+    ident = identity_from_claims(access_token.claims, hosted)
+    return tokens.oidc_account(ident, enroll=enroll)
