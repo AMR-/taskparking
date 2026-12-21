@@ -255,7 +255,6 @@ class Daemon:
             platform = "local"
         else:
             platform = "unknown"
-        hours = expires_in_hours if expires_in_hours else self.cfg.daemon.default_expiry_hours  # 0/None -> default
         p = Parked(
             id=models.new_id(),
             created_at=now,
@@ -265,7 +264,6 @@ class Daemon:
             origin_session_id=origin.get("session_id"),
             cwd=origin.get("cwd"),
             waker=waker,
-            expires_at=now + hours * 3600 if hours else None,
             poll_interval_s=max(MIN_POLL_S, float(wait_on.get("poll_interval_s", 5.0))),
             tenant=ident.tenant,
             user_id=ident.user,
@@ -280,10 +278,11 @@ class Daemon:
             p.wake_destination = settings.target_binding(waker, self.store)
         p.notify_destinations = self.notifier.bind_destinations(p, settings)
         if kind == models.WAIT_TIMER:
-            p.wake_at = _parse_when(wait_on, now)
+            try:
+                p.wake_at = _parse_when(wait_on, now)
+            except OverflowError as e:
+                raise ValueError("timer wake is out of range") from e
             p.next_poll_at = p.wake_at
-            if p.expires_at is not None and p.expires_at <= p.wake_at:
-                p.expires_at = p.wake_at + 3600
         elif kind == models.WAIT_TICKET:
             for k in ("server", "tool"):
                 if not wait_on.get(k):
@@ -317,10 +316,14 @@ class Daemon:
             p.check_tool = str(wait_on["name"])
             p.check_args = {"arguments": arguments, "delivery": delivery}
             p.status = models.INITIALIZING
+        default_hours = self.cfg.daemon.default_expiry_hours
         if ident.is_local:
+            p.set_expiry(expires_in_hours, default_hours)
             self.store.insert(p)
         else:
-            self.store.insert_hosted(p, self.cfg.hosted.max_open_parks_per_user, ident.token_id)
+            self.store.insert_hosted(p, self.cfg.hosted.max_open_parks_per_user, ident.token_id,
+                                     default_max_hours=self.cfg.hosted.max_park_hours,
+                                     expires_in_hours=expires_in_hours, default_expiry_hours=default_hours)
         if kind == models.WAIT_EVENT:
             setup = asyncio.create_task(self._start_event_park(p))
             self._event_setups.add(setup)
@@ -594,7 +597,7 @@ class Daemon:
         wanted = p.check_args.get("delivery", "auto")
         try:
             route = self.watcher.upstream_for(p)
-            async with asyncio.timeout(watcher_mod.UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+            async with self.watcher.upstream_wait(p), self.upstream.operation(route) as client:
                 modes = await events_adapter.delivery_modes(client, name)
         except events_adapter.EventsUnavailable as e:
             raise ValueError(f"{p.upstream_server} can't be waited on with events: {e}") from e
@@ -621,9 +624,11 @@ class Daemon:
             ready = False
             try:
                 try:
-                    async with asyncio.timeout(watcher_mod.UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+                    async with self.watcher.upstream_wait(p), self.upstream.operation(route) as client:
                         sub = await events_adapter.subscribe_webhook(client, name, args, url, secret, None,
                                                                      watcher_mod.EVENT_TTL_MS)
+                except watcher_mod._WaitDeadlineReached as e:
+                    raise ValueError(str(e)) from e
                 except (UpstreamError, TimeoutError) as e:
                     if wanted == "webhook":
                         raise ValueError(str(e)) from e
@@ -636,9 +641,10 @@ class Daemon:
                              "refresh_before": sub.refresh_before}
                     if getattr(sub, "truncated", False):
                         state["truncated"] = True
+                    now = self.clock.now()
                     ready = self.store.transition(p.id, models.INITIALIZING, models.WAITING, check_args=state,
-                                                  next_poll_at=self.watcher.event_renew_at(
-                                                      sub.refresh_before, self.clock.now()))
+                                                  before_expiry=now if p.strict_expiry else None,
+                                                  next_poll_at=self.watcher.event_renew_at(sub.refresh_before, now))
                     if not ready:
                         raise ValueError(interrupted)
             finally:
@@ -650,15 +656,17 @@ class Daemon:
             raise ValueError(f"can't wait on {name!r}: the server offers {modes}, and TaskParking waits by poll "
                              "or (with a public https receiver) webhook")
         try:
-            async with asyncio.timeout(watcher_mod.UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+            async with self.watcher.upstream_wait(p), self.upstream.operation(route) as client:
                 first = await events_adapter.poll(client, name, args, None)  # "from now": no events, a cursor
         except (UpstreamError, TimeoutError) as e:
             raise ValueError(str(e)) from e
         state = {**p.check_args, "delivery": "poll", "cursor": first.cursor}
         if first.truncated:
             state["truncated"] = True
+        now = self.clock.now()
         if not self.store.transition(p.id, models.INITIALIZING, models.WAITING, check_args=state,
-                                     next_poll_at=self.clock.now() + max(p.poll_interval_s, first.next_poll_s or 0.0)):
+                                     before_expiry=now if p.strict_expiry else None,
+                                     next_poll_at=now + max(p.poll_interval_s, first.next_poll_s or 0.0)):
             raise ValueError("park was cancelled or deleted while subscribing")
 
     def _webhook_status(self, token: str) -> WebhookStatus | None:
@@ -675,7 +683,8 @@ class Daemon:
             args = {**current.check_args, "truncated": True}
             if cursor is not None:
                 args["cursor"] = cursor
-            return self.store.transition(p.id, models.WAITING, models.WAITING, check_args=args)
+            return self.store.transition(p.id, models.WAITING, models.WAITING, check_args=args,
+                                         before_expiry=self.clock.now() if current.strict_expiry else None)
 
         return WebhookStatus(p.status, negotiated_events=True, record_gap=record_gap)
 
@@ -691,14 +700,16 @@ class Daemon:
         if p.wait_kind == models.WAIT_EVENT and not failed and isinstance(payload, dict) and "eventId" in payload:
             payload = events_adapter.event_result(payload, truncated=p.check_args.get("truncated", False))
         task = self.watcher.claim_completion(p, models.FAILED if failed else models.DONE, payload)
-        if task is not None:
-            if p.wait_kind == models.WAIT_EVENT:
-                self.watcher.end_event_subscription_bg(p)  # one event was all we wanted
-            if wait_for_wake:
-                # The local IPC/CLI retains its synchronous response. HTTP
-                # acknowledges the claim without waiting for the dispatch.
-                await asyncio.shield(task)
-        return {"parked_id": p.id, "completed": task is not None}
+        completed = task is not None
+        if completed and p.wait_kind == models.WAIT_EVENT:
+            self.watcher.end_event_subscription_bg(p)  # one event was all we wanted
+        if not completed and p.strict_expiry and p.expires_at is not None and (now := self.clock.now()) >= p.expires_at:
+            task = self.watcher.claim_expiration(p, now)
+        if task is not None and wait_for_wake:
+            # The local IPC/CLI retains its synchronous response. HTTP
+            # acknowledges the claim without waiting for the dispatch.
+            await asyncio.shield(task)
+        return {"parked_id": p.id, "completed": completed}
 
     async def tick(self) -> int:
         return await self._tick(wait_for_checks=True)

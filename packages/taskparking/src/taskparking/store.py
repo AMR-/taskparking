@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS parked (
     upstream_binding TEXT,
     wake_started_at {REAL},
     wake_destination TEXT,
-    notify_destinations TEXT
+    notify_destinations TEXT,
+    strict_expiry INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS parked_status_idx ON parked(status, next_poll_at);
 CREATE INDEX IF NOT EXISTS parked_webhook_idx ON parked(webhook_token);
@@ -118,6 +119,8 @@ CREATE TABLE IF NOT EXISTS users (
     email TEXT,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
     max_open_parks INTEGER CHECK (max_open_parks >= 0),
+    max_park_hours INTEGER CHECK (max_park_hours > 0),
+    max_wake_targets INTEGER CHECK (max_wake_targets >= -1),
     created_at {REAL} NOT NULL,
     PRIMARY KEY (tenant, user_id)
 );
@@ -160,7 +163,7 @@ COLUMNS = [
     "expires_at", "outcome", "tenant", "user_id", "user_email", "label", "notify", "platform",
     "origin_machine", "wake_link", "webhook_secret", "wake_attempt", "finalized_at",
     "upstream_scope", "upstream_cwd", "upstream_binding", "wake_started_at",
-    "wake_destination", "notify_destinations", "wake_event",
+    "wake_destination", "notify_destinations", "wake_event", "strict_expiry",
 ]
 
 # Columns added after v0.1's schema; older stores get them with ALTER TABLE on open.
@@ -184,9 +187,21 @@ ADDED_COLUMNS: dict[str, str] = {
     "wake_started_at": "{REAL}",
     "wake_destination": "TEXT",
     "notify_destinations": "TEXT",
+    "strict_expiry": "INTEGER NOT NULL DEFAULT 0",
+}
+
+ADDED_USER_COLUMNS = {
+    "max_park_hours": "INTEGER CHECK (max_park_hours > 0)",
+    "max_wake_targets": "INTEGER CHECK (max_wake_targets >= -1)",
 }
 
 _ANY_ATTEMPT = object()
+# Delivery of a result already obtained may finish later, but a relay must not
+# pick up an input request for upstream work whose waiting deadline has passed.
+_LIVE_RELAY_JOB = (
+    "(kind != 'wake' OR NOT EXISTS (SELECT 1 FROM parked p WHERE p.id = relay_jobs.parked_id "
+    "AND p.strict_expiry = 1 AND p.outcome = 'input_required' AND p.expires_at <= ?))"
+)
 
 
 def _jsonify(fields: dict[str, Any]) -> dict[str, Any]:
@@ -228,6 +243,7 @@ def _relay_notification_result(ok: bool, timed_out: bool) -> tuple[str, str]:
 class RelaySettlement:
     job: dict[str, Any]
     updated_park: Parked | None  # only set on the first successful transition, for notification
+    expired_input: bool = False
 
 
 class Store:
@@ -262,7 +278,7 @@ class Store:
         with self.transaction():
             if self.backend == "postgres":
                 self._one("SELECT pg_advisory_xact_lock(hashtext(?))", ["taskparking-schema"])
-            # Create/migrate the parked table first, then indexes that may use migrated columns.
+            # Create/migrate tables first, then indexes that may use migrated columns.
             for s in statements:
                 if s.startswith("CREATE TABLE"):
                     self._conn.execute(s)
@@ -273,6 +289,10 @@ class Store:
             if "wake_started_at" not in cols:
                 # Old in-flight rows did not record whether dispatch had started.
                 self._execute("UPDATE parked SET wake_started_at = created_at WHERE status = ?", [models.WAKING])
+            user_cols = self._existing_columns("users")
+            for name, decl in ADDED_USER_COLUMNS.items():
+                if name not in user_cols:
+                    self._conn.execute(f"ALTER TABLE users ADD COLUMN {name} {decl}")
             if "report_park_updated" not in self._existing_columns("relay_jobs"):
                 self._conn.execute("ALTER TABLE relay_jobs ADD COLUMN report_park_updated INTEGER")
             if "revision" not in self._existing_columns("targets"):
@@ -354,14 +374,16 @@ class Store:
         return _row(row) if row is not None else None
 
     def create_user(self, tenant: str, user_id: str, email: str | None, now: float,
-                    max_open_parks: int | None = None) -> bool:
+                    max_open_parks: int | None = None, *, max_park_hours: int | None = None,
+                    max_wake_targets: int | None = None) -> bool:
         return self._execute(
-            "INSERT INTO users (tenant, user_id, email, max_open_parks, created_at) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT (tenant, user_id) DO NOTHING", [tenant, user_id, email, max_open_parks, now],
+            "INSERT INTO users (tenant, user_id, email, max_open_parks, max_park_hours, max_wake_targets, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tenant, user_id) DO NOTHING",
+            [tenant, user_id, email, max_open_parks, max_park_hours, max_wake_targets, now],
         ).rowcount == 1
 
     def update_user(self, tenant: str, user_id: str, **fields: Any) -> dict[str, Any] | None:
-        if not fields.keys() <= {"email", "status", "max_open_parks"}:
+        if not fields.keys() <= {"email", "status", "max_open_parks", "max_park_hours", "max_wake_targets"}:
             raise ValueError("unknown user fields")
         if fields:
             sets = ", ".join(f"{key} = ?" for key in fields)
@@ -430,6 +452,10 @@ class Store:
             [*(row[k] for k in ("id", "tenant", "user_id", "kind", "name", "type", "spec_json",
                                "secret_ciphertext", "created_at")), secrets.token_hex(16)],
         )
+
+    def count_wake_targets(self, tenant: str, user_id: str) -> int:
+        return self._one("SELECT COUNT(*) AS n FROM targets WHERE tenant = ? AND user_id = ? AND kind = 'target'",
+                         [tenant, user_id])["n"]
 
     def delete_target(self, tenant: str, user_id: str, name: str) -> bool:
         return self._execute("DELETE FROM targets WHERE tenant = ? AND user_id = ? AND name = ?",
@@ -513,7 +539,7 @@ class Store:
             raise AccessDenied("user is suspended")
 
     def check_hosted_park_capacity(self, tenant: str, user_id: str, default_limit: int,
-                                   token_id: str | None = None) -> None:
+                                   token_id: str | None = None) -> dict[str, Any] | None:
         """Check eligibility without reserving a slot; insertion repeats this under the owner lock."""
         if token_id:
             self.check_live_token(tenant, user_id, token_id)
@@ -526,11 +552,21 @@ class Store:
         if self.count_open(tenant, user_id) >= limit:
             raise ValueError(f"you have reached your limit of {limit} unfinished parks; "
                              "cancel some with cancel_parked")
+        return user
 
-    def insert_hosted(self, p: Parked, default_limit: int, token_id: str | None = None) -> None:
+    def insert_hosted(self, p: Parked, default_limit: int, token_id: str | None = None, *,
+                      default_max_hours: int | None = None, expires_in_hours: float | None = None,
+                      default_expiry_hours: float | None = None) -> None:
         with self.transaction():
             self.lock_owner(p.tenant, p.user_id)
-            self.check_hosted_park_capacity(p.tenant, p.user_id, default_limit, token_id)
+            user = self.check_hosted_park_capacity(p.tenant, p.user_id, default_limit, token_id)
+            max_hours = user["max_park_hours"] if user and user["max_park_hours"] is not None else default_max_hours
+            if expires_in_hours is not None or default_expiry_hours is not None:
+                p.set_expiry(expires_in_hours, default_expiry_hours, max_hours)
+            elif max_hours is not None:
+                # Direct store callers may provide an already prepared expiry.
+                requested = (p.expires_at - p.created_at) / 3600 if p.expires_at is not None else None
+                p.set_expiry(requested, None, max_hours)
             self.insert(p)
 
     def insert(self, p: Parked) -> None:
@@ -569,8 +605,9 @@ class Store:
         ).rowcount == 1
 
     def transition(self, parked_id: str, from_status: str | Iterable[str], to_status: str, *,
-                   expected_attempt: object = _ANY_ATTEMPT, **fields: Any) -> bool:
-        """Compare-and-swap status, optionally limited to a particular wake attempt."""
+                   expected_attempt: object = _ANY_ATTEMPT, before_expiry: float | None = None,
+                   **fields: Any) -> bool:
+        """Compare-and-swap status, optionally limited by wake attempt and deadline."""
         froms = [from_status] if isinstance(from_status, str) else list(from_status)
         placeholders = ", ".join("?" for _ in froms)
         extra = ""
@@ -589,8 +626,13 @@ class Store:
         elif expected_attempt is not _ANY_ATTEMPT:
             attempt_clause = " AND wake_attempt = ?"
             params.append(expected_attempt)
+        deadline_clause = ""
+        if before_expiry is not None:
+            deadline_clause = " AND (expires_at IS NULL OR expires_at > ?)"
+            params.append(before_expiry)
         cur = self._execute(
-            f"UPDATE parked SET status = ?{extra} WHERE id = ? AND status IN ({placeholders}){attempt_clause}", params)
+            f"UPDATE parked SET status = ?{extra} WHERE id = ? AND status IN ({placeholders})"
+            f"{attempt_clause}{deadline_clause}", params)
         return cur.rowcount == 1
 
     def delete(self, parked_id: str, *, only_status: str | None = None) -> None:
@@ -598,6 +640,25 @@ class Store:
             self._execute("DELETE FROM parked WHERE id = ?", [parked_id])
         else:
             self._execute("DELETE FROM parked WHERE id = ? AND status = ?", [parked_id, only_status])
+
+    def shorten_task_expiry(self, parked_id: str, deadline: float, check_args: dict[str, Any]) -> bool:
+        return self._execute("UPDATE parked SET expires_at = ?, check_args = ? WHERE id = ? AND status = ? "
+                             "AND (expires_at IS NULL OR expires_at > ?)",
+                             [deadline, json.dumps(check_args), parked_id, models.WAITING, deadline]).rowcount == 1
+
+    def expire_deferred_input(self, p: Parked, now: float, result: dict[str, Any]) -> bool:
+        """Retire an overdue upstream input wake and any queued delivery together."""
+        with self.transaction():
+            changed = self._expire_input(p, now, result)
+            if changed:
+                self._execute("UPDATE relay_jobs SET done_at = ?, ok = 0, report = ? "
+                              "WHERE parked_id = ? AND kind = 'wake' AND done_at IS NULL",
+                              [now, json.dumps({"error": "park expired before receiving input"}), p.id])
+            return changed
+
+    def _expire_input(self, p: Parked, now: float, result: dict[str, Any]) -> bool:
+        return self.transition(p.id, p.status, models.EXPIRED, expected_attempt=p.wake_attempt,
+                               outcome=models.EXPIRED, result=result, last_error=None, finalized_at=now)
 
     # -- reads --------------------------------------------------------------
 
@@ -611,14 +672,16 @@ class Store:
 
     def due(self, now: float) -> list[Parked]:
         """Waiting parks whose next poll time has arrived, plus any active park past its expiry
-        (so blocked_auth / input_required / hourly webhook parks still expire on time)."""
+        (including capped waits that are still delivering an input request or an answer)."""
         expirable = sorted(models.ACTIVE - {models.INITIALIZING})
         active = ", ".join("?" for _ in expirable)
         rows = self._all(
             "SELECT * FROM parked WHERE (status = ? AND next_poll_at <= ?) "
-            f"OR (status IN ({active}) AND expires_at IS NOT NULL AND expires_at <= ?) "
+            f"OR (expires_at <= ? AND (status IN ({active}) OR "
+            "(strict_expiry = 1 AND (status = ? OR (outcome = ? AND status IN (?, ?, ?)))))) "
             "ORDER BY next_poll_at",
-            [models.WAITING, now, *expirable, now],
+            [models.WAITING, now, now, *expirable, models.ANSWERING, models.INPUT_REQUIRED,
+             models.WAKING, models.WAKE_FAILED, models.WAKE_UNCERTAIN],
         )
         return [Parked.from_row(_row(r)) for r in rows]
 
@@ -727,6 +790,13 @@ class Store:
         with self._existing_park(parked_id if require_park else None) as exists:
             if not exists:
                 raise KeyError("park was deleted before relay delivery")
+            if require_park and kind == "wake" and payload.get("outcome") == models.INPUT_REQUIRED:
+                park = self.get(parked_id)
+                if park is not None and park.strict_expiry and (
+                    park.status != models.WAKING or park.wake_attempt != payload.get("wake_attempt")
+                    or (park.expires_at is not None and now >= park.expires_at)
+                ):
+                    raise ValueError("input wake is no longer active")
             self._execute(
                 "INSERT INTO relay_jobs (id, tenant, user_id, machine, parked_id, kind, payload, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -755,16 +825,16 @@ class Store:
         rows = self._all(
             "SELECT * FROM relay_jobs WHERE tenant = ? AND user_id = ? AND done_at IS NULL "
             "AND (machine IS NULL OR machine = ?) AND (claimed_at IS NULL OR (kind = 'notify' AND claimed_at < ?)) "
-            "ORDER BY created_at, id LIMIT ?",
-            [tenant, user_id, machine, stale, limit],
+            f"AND {_LIVE_RELAY_JOB} ORDER BY created_at, id LIMIT ?",
+            [tenant, user_id, machine, stale, now, limit],
         )
         claimed = []
         for r in rows:
             job = _row(r)
             cur = self._execute(
                 "UPDATE relay_jobs SET claimed_by = ?, claimed_at = ? WHERE id = ? AND done_at IS NULL "
-                "AND (claimed_at IS NULL OR (kind = 'notify' AND claimed_at < ?))",
-                [machine, now, job["id"], stale],
+                f"AND (claimed_at IS NULL OR (kind = 'notify' AND claimed_at < ?)) AND {_LIVE_RELAY_JOB}",
+                [machine, now, job["id"], stale, now],
             )
             if cur.rowcount == 1:
                 job.update(claimed_by=machine, claimed_at=now)
@@ -772,14 +842,16 @@ class Store:
         return claimed
 
     def relay_jobs_since(self, tenant: str, user_id: str, machine: str, after: float,
-                         limit: int = 10, *, after_id: str | None = None) -> list[dict[str, Any]]:
+                         limit: int = 10, *, after_id: str | None = None,
+                         now: float | None = None) -> list[dict[str, Any]]:
         """Read only: a full cursor disambiguates jobs queued at the same time."""
         cursor = "created_at >= ?" if after_id is None else "(created_at, id) > (?, ?)"
         boundary = [after] if after_id is None else [after, after_id]
+        check_deadline = f"AND {_LIVE_RELAY_JOB} " if now is not None else ""
         rows = self._all(
             "SELECT * FROM relay_jobs WHERE tenant = ? AND user_id = ? AND done_at IS NULL AND claimed_at IS NULL "
-            f"AND (machine IS NULL OR machine = ?) AND {cursor} ORDER BY created_at, id LIMIT ?",
-            [tenant, user_id, machine, *boundary, limit],
+            f"AND (machine IS NULL OR machine = ?) AND {cursor} {check_deadline}ORDER BY created_at, id LIMIT ?",
+            [tenant, user_id, machine, *boundary, *([now] if now is not None else []), limit],
         )
         return [_job(r) for r in rows]
 
@@ -856,7 +928,8 @@ class Store:
                 return None
 
             updated_park = None
-            if p is not None:
+            expired_input = False
+            if p is not None and p.status == models.WAKING and p.wake_attempt == job["payload"].get("wake_attempt"):
                 fields: dict[str, Any] = {}
                 if ok:
                     final = p.outcome or models.DONE
@@ -868,8 +941,13 @@ class Store:
                     err = report.get("error") if isinstance(report, dict) else report
                     fields["last_error"] = (f"relay could not resume the agent: {err}" if owner is not None
                                             else str(err))[:1000]
-                if self.transition(p.id, models.WAKING, final, expected_attempt=job["payload"].get("wake_attempt"),
-                                   **fields):
+                expired_input = bool(p.strict_expiry and p.needs_input and p.expires_at is not None
+                                     and now >= p.expires_at)
+                if expired_input:
+                    changed = self._expire_input(p, now, p.expiry_result(now))
+                else:
+                    changed = self.transition(p.id, models.WAKING, final, expected_attempt=p.wake_attempt, **fields)
+                if changed:
                     updated_park = self.get(p.id)
             applied = int(updated_park is not None) if owner is not None else None
             self._execute("UPDATE relay_jobs SET done_at = ?, ok = ?, report = ?, report_park_updated = ? WHERE id = ?",
@@ -880,7 +958,7 @@ class Store:
                               "WHERE relay_job_id = ? AND parked_id = ? AND state = 'queued'",
                               [state, int(ok), detail, job_id, job["parked_id"]])
             job.update(done_at=now, ok=int(ok), report=report, report_park_updated=applied)
-            return RelaySettlement(job, updated_park)
+            return RelaySettlement(job, updated_park, expired_input)
 
     def touch_relay(self, tenant: str, user_id: str, machine: str, now: float, *, token_id: str | None = None) -> None:
         with self.transaction() if token_id else nullcontext():

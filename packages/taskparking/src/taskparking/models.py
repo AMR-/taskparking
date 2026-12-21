@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -115,11 +116,45 @@ class Parked:
     # Null means this park predates destination binding. An empty notification map authorizes no deliveries.
     wake_destination: str | None = field(default=None, repr=False)
     notify_destinations: dict[str, str] | None = field(default=None, repr=False)
+    strict_expiry: int = 0  # 1 when created with a hosted duration limit; persists across worker restarts
 
     @property
     def needs_input(self) -> bool:
         return (self.status == INPUT_REQUIRED or
                 (self.status in (WAKING, WAKE_FAILED, WAKE_UNCERTAIN) and self.outcome == INPUT_REQUIRED))
+
+    def set_expiry(self, requested_hours: float | None, default_hours: float | None,
+                   max_hours: int | None = None) -> None:
+        hours = requested_hours or default_hours  # preserve 0/None -> default
+        if max_hours is None:
+            self.strict_expiry = 0
+            self.expires_at = self.created_at + hours * 3600 if hours else None
+            if self.expires_at is not None and self.wake_at is not None and self.expires_at <= self.wake_at:
+                self.expires_at = self.wake_at + 3600
+            return
+
+        if requested_hours is not None and (
+            type(requested_hours) not in (int, float) or not 0 <= requested_hours <= max_hours
+        ):
+            raise ValueError(f"expires_in_hours must be a finite number from 0 to your account limit of {max_hours} hours")
+        # A disabled (0), non-finite, or longer daemon default cannot remove the cap.
+        hours = hours if hours is not None and 0 < hours <= max_hours else max_hours
+        deadline = self.created_at + max_hours * 3600
+        self.expires_at = self.created_at + hours * 3600
+        if self.wake_at is not None:
+            if not math.isfinite(self.wake_at) or self.wake_at > deadline:
+                raise ValueError(f"timer wake must be finite and within your account limit of {max_hours} hours")
+            if self.expires_at <= self.wake_at:
+                self.expires_at = min(self.wake_at + 3600, deadline)
+        self.strict_expiry = 1
+
+    def expiry_result(self, now: float) -> dict[str, Any]:
+        result: dict[str, Any] = {"kind": "expired", "at": now}
+        task_deadline = self.check_args.get("task_expires_at") if self.wait_kind == WAIT_TASK else None
+        if task_deadline is not None and now >= task_deadline:
+            result["reason"] = ("the upstream task's lifetime (ttlMs) ran out; the server may have "
+                                "discarded it. Start the work again if it's still needed.")
+        return result
 
     def to_row(self) -> dict[str, Any]:
         d = asdict(self)

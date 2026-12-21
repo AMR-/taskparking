@@ -63,6 +63,70 @@ async def test_admin_disabled_and_untrusted_peer(make_daemon, cfg):
         await srv.stop()
 
 
+async def test_admin_account_quotas_keep_existing_wake_targets(make_daemon, cfg, clock, handoff, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    cfg.hosted.max_park_hours = 1
+    cfg.hosted.max_wake_targets = 1
+    monkeypatch.setattr(stored_targets, "validate_public_https", lambda *_: None)
+    monkeypatch.setattr(stored_targets, "post_public_https", lambda *_args, **_kw: 200)
+    srv = server(make_daemon, cfg, mcp=True)
+    await srv.start()
+    try:
+        body = {"tenant": "company", "user_id": "alex", "email": "alex@example.org",
+                "max_open_parks": 5, "max_park_hours": 3, "max_wake_targets": -1}
+        base = "/admin/users/company/alex"
+        for field, invalid in (("max_open_parks", -1), ("max_park_hours", 0), ("max_park_hours", True),
+                               ("max_wake_targets", -2), ("max_wake_targets", 1.5),
+                               ("max_wake_targets", 2**31)):
+            payload = {field: invalid}
+            status, error = await request(srv, "POST", "/admin/users", {**body, **payload})
+            assert status == 400 and field in error["error"]
+        status, created = await request(srv, "POST", "/admin/users", body)
+        assert status == 201 and all(created["user"][k] == v for k, v in body.items())
+        token = created["token"]
+        assert (await request(srv, "PATCH", base, {"max_park_hours": -1}))[0] == 400
+        assert (await request(srv, "PATCH", base, {"max_wake_targets": False}))[0] == 400
+
+        args = {"handoff": handoff, "wait_on": {"kind": "webhook"}, "expires_in_hours": 3}
+        async with Client(srv.base_url + "/mcp", auth=token) as client:
+            p = (await client.call_tool("park", args)).data
+            assert srv.daemon.store.get(p["parked_id"]).expires_at == clock.now() + 3 * 3600
+            with pytest.raises(ToolError, match="account limit of 3 hours"):
+                await client.call_tool("park", {**args, "expires_in_hours": 4})
+
+        dest = {"kind": "target", "type": "webhook", "spec": {"url": "https://wake.example.org"}}
+        targets = base + "/targets/"
+        one, two, route = targets + "one", targets + "two", targets + "route"
+        assert (await request(srv, "PUT", one, dest))[0] == 201
+        assert (await request(srv, "PUT", two, dest))[0] == 201  # -1 overrides host cap of 1
+        status, park = await request(srv, "POST", "/api/rpc", {
+            "method": "park", "params": {"handoff": handoff, "wait_on": {"kind": "timer", "in_seconds": 1},
+                                         "waker": "two"}}, token)
+        assert status == 200
+        status, updated = await request(srv, "PATCH", base, {"max_park_hours": None, "max_wake_targets": None})
+        assert status == 200 and updated["user"]["max_open_parks"] == 5
+        assert updated["user"]["max_park_hours"] is updated["user"]["max_wake_targets"] is None
+        assert (await request(srv, "POST", "/api/rpc", {"method": "park", "params": args}, token))[0] == 400
+        assert (await request(srv, "PUT", one, dest))[0] == 200
+        assert (await request(srv, "PUT", route, {**dest, "kind": "notify_route"}))[0] == 201
+        assert (await request(srv, "PUT", route, dest))[0] == 409
+        assert (await request(srv, "PUT", targets + "three", dest))[0] == 409
+        clock.advance(2)
+        assert await srv.daemon.tick() == 1
+        assert srv.daemon.store.get(park["result"]["parked_id"]).status == models.DONE
+        assert (await request(srv, "DELETE", two))[0] == 200
+        assert (await request(srv, "PUT", route, dest))[0] == 409  # exactly at the cap
+        assert (await request(srv, "DELETE", one))[0] == 200
+        assert (await request(srv, "PUT", route, dest))[0] == 200  # conversion is permitted again
+        assert (await request(srv, "PATCH", base, {"max_wake_targets": 0}))[0] == 200
+        assert (await request(srv, "PUT", route, dest))[0] == 200
+        assert (await request(srv, "PUT", targets + "three", dest))[0] == 409
+    finally:
+        await srv.stop()
+
+
 async def test_admin_account_lifecycle(make_daemon, cfg, clock, monkeypatch, caplog):
     import taskparking.admin as admin
     import taskparking.watcher as watcher

@@ -3,12 +3,18 @@ TASKPARKING_TEST_PG_DSN is set (e.g. postgresql://postgres:pw@localhost:5432/pos
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import pytest
+from starlette.requests import Request
 
-from taskparking import models
+from taskparking import admin, models, stored_targets
 from taskparking.identity import AccessDenied, StoredTokens, _hash
 from taskparking.models import Parked
 from taskparking.store import PostgresStore, Store
@@ -22,6 +28,19 @@ CREATE TABLE parked (
     attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, result TEXT, waker TEXT NOT NULL DEFAULT 'notify',
     woken_at REAL, expires_at REAL
 );
+"""
+
+# Hosted admin users schema before duration and wake-target quotas.
+PRE_LIMIT_USERS_SCHEMA = """
+CREATE TABLE users (
+    tenant TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    email TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    max_open_parks INTEGER CHECK (max_open_parks >= 0),
+    created_at {REAL} NOT NULL,
+    PRIMARY KEY (tenant, user_id)
+)
 """
 
 
@@ -60,6 +79,109 @@ def store(request, tmp_path):
             s._execute(f"DELETE FROM {t}")
     yield s
     s.close()
+
+
+def test_existing_hosted_schema_migrates_in_place(store):
+    def reopen():
+        return PostgresStore(store.dsn) if store.backend == "postgres" else Store(store.path)
+
+    def seed(conn):
+        conn.execute(PRE_LIMIT_USERS_SCHEMA.format(REAL=store.REAL))
+        conn.execute("INSERT INTO users (tenant, user_id, email, max_open_parks, created_at) "
+                     "VALUES ('acme', 'alex', 'alex@example.org', 7, 42)")
+        conn.execute(V01_SCHEMA.replace("REAL", store.REAL))
+        conn.execute("INSERT INTO parked (id, created_at, handoff, wait_kind, status, expires_at) "
+                     "VALUES ('P-00000001', 42, 'legacy', 'webhook', 'waiting', 100)")
+
+    if store.backend == "postgres":
+        from psycopg import connect
+        from psycopg.conninfo import make_conninfo
+
+        schema = "pre_limits_" + uuid4().hex
+        with connect(store.dsn, autocommit=True) as root:
+            root.execute(f"CREATE SCHEMA {schema}")
+            dsn = make_conninfo(store.dsn, options=f"-c search_path={schema}")
+            try:
+                with connect(dsn, autocommit=True) as conn:
+                    seed(conn)
+                _assert_existing_user_migration(lambda: PostgresStore(dsn))
+            finally:
+                root.execute(f"DROP SCHEMA {schema} CASCADE")
+    else:
+        store._execute("DROP TABLE users")
+        store._execute("DROP TABLE parked")
+        seed(store._conn)
+        _assert_existing_user_migration(reopen)
+
+
+def _assert_existing_user_migration(reopen):
+    upgraded = reopen()
+    try:
+        assert upgraded.get_user("acme", "alex") == {
+            "tenant": "acme", "user_id": "alex", "email": "alex@example.org",
+            "status": "active", "created_at": 42, "max_open_parks": 7,
+            "max_park_hours": None, "max_wake_targets": None,
+        }
+        legacy = upgraded.get("P-00000001")
+        assert (legacy.handoff, legacy.expires_at, legacy.strict_expiry) == ("legacy", 100, 0)
+        p = Parked(id="P-00000002", created_at=50, handoff="new hosted", wait_kind="webhook",
+                   tenant="acme", user_id="alex")
+        upgraded.insert_hosted(p, 500, default_max_hours=1, default_expiry_hours=0)
+        upgraded.update_user("acme", "alex", max_park_hours=24, max_wake_targets=-1)
+    finally:
+        upgraded.close()
+    upgraded = reopen()
+    try:
+        alex = upgraded.get_user("acme", "alex")
+        assert (alex["max_open_parks"], alex["max_park_hours"], alex["max_wake_targets"]) == (7, 24, -1)
+        hosted = upgraded.get("P-00000002")
+        assert (hosted.expires_at, hosted.strict_expiry) == (3650, 1)
+    finally:
+        upgraded.close()
+
+
+def test_concurrent_target_creation_reserves_only_one_slot(store, make_daemon, clock, monkeypatch):
+    other = PostgresStore(store.dsn) if store.backend == "postgres" else Store(store.path)
+    try:
+        store.create_user("acme", "alex", "alex@example.org", clock.now(), max_wake_targets=1)
+        monkeypatch.setattr(stored_targets, "validate_public_https", lambda *_: None)
+        ready = threading.Barrier(2)
+        prepare_target = admin.prepare_target
+
+        async def together(*args):
+            row = await prepare_target(*args)
+            # Both independent admin instances must have read the initial account
+            # and target state before either begins its owner-locked write.
+            await asyncio.to_thread(ready.wait, 5)
+            return row
+
+        monkeypatch.setattr(admin, "prepare_target", together)
+        admins = [admin.AdminAPI(make_daemon(store=s)) for s in (store, other)]
+        body = json.dumps({"kind": "target", "type": "webhook", "spec": {"url": "https://wake.example.org"}})
+
+        def put(api, name):
+            async def send():
+                async def receive():
+                    return {"type": "http.request", "body": body.encode()}
+
+                request = Request({"type": "http", "headers": [],
+                                   "path_params": {"tenant": "acme", "user_id": "alex", "name": name}}, receive)
+                try:
+                    response = await api.put_target(request)
+                    return response.status_code, json.loads(response.body)
+                except admin.APIError as exc:
+                    return exc.status, {"error": str(exc)}
+
+            return asyncio.run(send())
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(put, api, name) for api, name in zip(admins, ("one", "two"))]
+            accepted, refused = sorted(f.result(timeout=10) for f in futures)
+        assert accepted[0] == 201
+        assert refused == (409, {"error": "account has reached its limit of 1 stored wake targets"})
+        assert store.count_wake_targets("acme", "alex") == 1
+    finally:
+        other.close()
 
 
 def test_store_round_trip_and_cas(store):

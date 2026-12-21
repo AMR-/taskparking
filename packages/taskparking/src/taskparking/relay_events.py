@@ -55,7 +55,7 @@ def read_relay_jobs(daemon: "Daemon", ident: Identity, machine: str, cursor: str
     # cursors may replay a hint, but they no longer skip tied jobs.
     jobs = daemon.store.relay_jobs_since(ident.tenant, ident.user, machine, after,
                                         max(1, min(MAX_EVENTS, max_events or MAX_EVENTS)),
-                                        after_id=after_id if separator else None)
+                                        after_id=after_id if separator else None, now=now)
     if not jobs:
         return [], cursor
     events = [{"event_id": j["id"], "timestamp": j["created_at"],

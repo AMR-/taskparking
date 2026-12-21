@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("taskparking.admin")
 ADMIN_PREFIX = "tp_admin_"
 REQUESTS_PER_MINUTE = 120
+ACCOUNT_QUOTAS = {"max_open_parks": 0, "max_park_hours": 1, "max_wake_targets": -1}
 
 
 def reply(body: dict, status: int = 200, **headers: str) -> JSONResponse:
@@ -44,6 +45,7 @@ def export_park(park: Parked) -> dict:
     record = asdict(park)
     record.pop("webhook_token")
     record.pop("webhook_secret")
+    record.pop("strict_expiry")
     if park.wait_kind == models.WAIT_EVENT:
         record["check_args"].pop("webhook_url", None)
     return {**record, "parked_id": park.id}
@@ -144,20 +146,21 @@ class AdminAPI:
 
     @staticmethod
     def _fields(body: dict) -> dict:
-        out = {k: body[k] for k in ("status", "email", "max_open_parks") if k in body}
+        out = {k: body[k] for k in ("status", "email", *ACCOUNT_QUOTAS) if k in body}
         if "status" in out and out["status"] not in ("active", "suspended"):
             raise APIError(400, "status must be active or suspended")
         if (email := out.get("email")) is not None:
             if (not isinstance(email, str) or len(email) > 320
                     or not re.fullmatch(r"[^@\s]+@[^@\s]+", email)):
                 raise APIError(400, "email must be an email address or null")
-        if (cap := out.get("max_open_parks")) is not None:
-            if type(cap) is not int or not 0 <= cap <= 2**31 - 1:
-                raise APIError(400, "max_open_parks must be a non-negative integer or null")
+        for field, minimum in ACCOUNT_QUOTAS.items():
+            cap = out.get(field)
+            if cap is not None and (type(cap) is not int or not minimum <= cap <= 2**31 - 1):
+                raise APIError(400, f"{field} must be an integer from {minimum} to {2**31 - 1} or null")
         return out
 
     async def create(self, request: Request):
-        body = await self._body(request, {"tenant", "user_id", "email", "max_open_parks"})
+        body = await self._body(request, {"tenant", "user_id", "email", *ACCOUNT_QUOTAS})
         tenant, user = body.get("tenant"), body.get("user_id")
         if (not isinstance(tenant, str) or not isinstance(user, str) or "/" in user or user.strip() in (".", "..")
                 or body.get("email") is None):
@@ -166,7 +169,7 @@ class AdminAPI:
         fields = self._fields(body)
         with self.store.transaction():
             self.store.lock_owner(tenant, user)
-            if not self.store.create_user(tenant, user, fields["email"], self.now(), fields.get("max_open_parks")):
+            if not self.store.create_user(tenant, user, now=self.now(), **fields):
                 raise APIError(409, "user already exists")
             token, record = self.tokens.issue(tenant, user)
             account = self._user(tenant, user)
@@ -179,7 +182,7 @@ class AdminAPI:
 
     async def patch(self, request: Request):
         owner = self._owner(request)
-        fields = self._fields(await self._body(request, {"status", "email", "max_open_parks"}))
+        fields = self._fields(await self._body(request, {"status", "email", *ACCOUNT_QUOTAS}))
         with self.store.transaction():
             self.store.lock_owner(*owner)
             self._user(*owner)
@@ -222,6 +225,12 @@ class AdminAPI:
             self.store.lock_owner(*owner)
             if self._user(*owner) != user or self._target(owner, name) != existing:
                 raise APIError(409, "account or target changed; retry the request")
+            if row["kind"] == "target" and (existing is None or existing["kind"] != "target"):
+                limit = user["max_wake_targets"]
+                if limit is None:
+                    limit = self.cfg.hosted.max_wake_targets
+                if limit is not None and limit != -1 and self.store.count_wake_targets(*owner) >= limit:
+                    raise APIError(409, f"account has reached its limit of {limit} stored wake targets")
             self.store.put_target(row)
             saved = self._target(owner, name)
         return reply({"target": public_target(saved)}, 200 if existing else 201)

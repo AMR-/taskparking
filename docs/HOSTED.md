@@ -136,6 +136,8 @@ default_tenant = "default"
 allowed_tenants = []        # which companies may sign in (see §4.2)
 ticket_upstreams = []       # upstreams signed-in callers may make the daemon poll (§9)
 max_open_parks_per_user = 500
+# max_park_hours = 24       # optional positive integer; omitted means no duration cap
+# max_wake_targets = 1      # optional non-negative integer; omitted means no target cap
 relay_job_timeout_hours = 24
 stateless_http = true
 ```
@@ -498,7 +500,7 @@ instructions block so agents behave the same either way.
   only its own local templates, in allowed directories.
 - **Notifications can only reach configured contacts**, and carry pointers,
   not results.
-- **Limits:** `max_open_parks_per_user` (500 unless overridden per user),
+- **Limits:** [per-account park and wake target quotas](#per-account-quotas),
   MCP, RPC, relay report, webhook and admin request bodies (`max_body_bytes`,
   1 MB), `wait` capped at 45 s, relay polls at 55 s. Relay jobs are
   isolated by account; machine names are routing labels, not device credentials.
@@ -579,13 +581,13 @@ authorized request; they don't need a TaskParking API token. Use a stable
 OIDC user claim that fits in one URL path segment for these admin routes.
 
 - `POST /admin/users` accepts `tenant`, `user_id`, `email`, and optional
-  `max_open_parks` (a non-negative integer, or `null` to inherit the hosted
-  cap). It returns the user, a token ID and the plaintext token once.
+  `max_open_parks`, `max_park_hours`, and `max_wake_targets`. It returns
+  the user, a token ID and the plaintext token once.
   Duplicate accounts get 409.
 - `GET /admin/users/{tenant}/{user_id}` returns the account, counts, and
-  token metadata. `PATCH` accepts `email`, `max_open_parks` and/or `status`
-  (`active` or `suspended`). Suspension blocks sign-in; it does not cancel
-  already parked work.
+  token metadata. `PATCH` accepts `email`, any of the three limit fields,
+  and/or `status` (`active` or `suspended`). Omitted fields are left unchanged.
+  Suspension blocks sign-in; it does not cancel already parked work.
 - `POST /admin/users/{tenant}/{user_id}/tokens` issues another token
   (optional `label`). Rotate by issuing a replacement, switching the client,
   then calling `DELETE /admin/tokens/{token_id}`.
@@ -606,6 +608,39 @@ OIDC user claim that fits in one URL path segment for these admin routes.
   must not be able to return.
 - `GET /admin/stats` returns `users`, `open_parks`, and `wakes_last_24h`
   (parks with a recorded wake in that window).
+
+### Per-account quotas
+
+The user payload returns the stored overrides, not the effective limits.
+On creation an omitted limit is equivalent to `null`; on update, send
+`null` to restore inheritance. Non-null values must be JSON integers, at
+most 2,147,483,647.
+
+- `max_open_parks`: non-negative; inherits `[hosted].max_open_parks_per_user`
+  (500 by default). At the limit, new parks are refused.
+- `max_park_hours`: positive; inherits `[hosted].max_park_hours`, which is
+  uncapped when omitted. On a capped account, an omitted or zero
+  `expires_in_hours` uses the daemon's default expiry, bounded by the account's
+  duration limit.
+  If the daemon's expiry is disabled, the cap still applies. An explicit
+  positive expiry can use the full allowed duration. Non-finite or over-cap expiry
+  requests and timer wakes are refused. Timers may be scheduled exactly at the
+  cap; the usual timer expiry padding never extends that deadline.
+- `max_wake_targets`: non-negative, `-1` for explicitly unlimited, or `null`
+  to inherit `[hosted].max_wake_targets` (unlimited when omitted). Only
+  per-account stored destinations of kind `target` count, not `notify_route`,
+  built-in wakers, or operator-configured destinations. Creating a target or
+  converting a notification route into a target returns 409 at the cap.
+  Lowering the limit leaves existing targets usable and editable, including
+  for existing parks. They still count toward the quota. Replacing a target
+  still invalidates earlier parks' bindings to that destination.
+
+Duration changes apply to new hosted parks (MCP and `/api/rpc`, including
+upstream calls that park automatically), not to existing parks or the local
+socket. Results arriving at or after a capped park's expiry cannot complete the
+wait, and pending upstream input cannot restart it. Delivery of a result already
+accepted can still finish later (for example, when a laptop relay reconnects).
+The park deadline does not guarantee that the upstream service stops its own work.
 
 ### Try it on loopback
 

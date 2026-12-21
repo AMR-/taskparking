@@ -285,6 +285,8 @@ class HostedConfig:
     # park on webhooks (the service pushes to webhook_url) or timers.
     ticket_upstreams: list[str] = field(default_factory=list)
     max_open_parks_per_user: int = 500
+    max_park_hours: int | None = None
+    max_wake_targets: int | None = None
     relay_job_timeout_hours: float = 24.0
     relay_lease_seconds: float = 120.0
     max_body_bytes: int = 1_000_000
@@ -292,6 +294,12 @@ class HostedConfig:
     admin: HostedAdminConfig = field(default_factory=HostedAdminConfig)
     # How often the relay's event stream (MCP Events, taskparking.relay_job) checks for new jobs.
     relay_event_poll_ms: int = 5_000
+
+    def __post_init__(self) -> None:
+        for field_name, minimum in (("max_park_hours", 1), ("max_wake_targets", 0)):
+            value = getattr(self, field_name)
+            if value is not None and (type(value) is not int or not minimum <= value <= 2**31 - 1):
+                raise ValueError(f"[hosted].{field_name} must be an integer from {minimum} to {2**31 - 1}")
 
 
 @dataclass

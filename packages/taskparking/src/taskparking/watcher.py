@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import secrets
 import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 from taskparking import events_adapter, models, tasks_adapter
@@ -44,6 +46,11 @@ EVENT_RENEW_MARGIN_S = 300.0  # renew up to this long before the grant ends
 PENDING_WORDS = {"pending", "working", "running", "in_progress", "queued", "waiting"}
 DONE_WORDS = {"done", "completed", "complete", "ok", "success", "succeeded", "finished"}
 FAILED_WORDS = {"failed", "error", "cancelled", "canceled", "expired", "no_answer"}
+
+
+class _WaitDeadlineReached(TimeoutError):
+    def __init__(self) -> None:
+        super().__init__("park expired while waiting for the upstream")
 
 
 class Watcher:
@@ -101,7 +108,7 @@ class Watcher:
         for p in self.store.due(now):
             if p.id in self._checks:
                 continue
-            upstream = p.wait_kind in UPSTREAM_WAITS and (p.expires_at is None or now < p.expires_at)
+            upstream = p.wait_kind in UPSTREAM_WAITS and not self._deadline_reached(p, now)
             if upstream:
                 if len(self._upstream_checks) >= MAX_UPSTREAM_CHECKS:
                     continue
@@ -146,33 +153,87 @@ class Watcher:
             return False
         now = self.clock.now()
         try:
-            if p.status in models.ACTIVE and p.expires_at is not None and now >= p.expires_at:
-                expired: dict[str, Any] = {"kind": "expired", "at": now}
-                if p.wait_kind == models.WAIT_TASK:
-                    task_deadline = (p.check_args or {}).get("task_expires_at")
-                    if task_deadline is not None and now >= task_deadline:
-                        expired["reason"] = ("the upstream task's lifetime (ttlMs) ran out; the server may have "
-                                             "discarded it. Start the work again if it's still needed.")
-                wake = self.claim_completion(p, models.EXPIRED, expired, from_status=p.status)
-                if wake is None:
-                    return False
-                if p.wait_kind == models.WAIT_EVENT:
-                    self.end_event_subscription_bg(p)
-                await asyncio.shield(wake)
-                return True
+            if self._deadline_reached(p, now) and not self._timer_within_deadline(p):
+                return await self._expire(p, now)
             if p.status == models.WAITING and p.next_poll_at <= now:
-                return await self._check(p, now)
+                if await self._check(p, now):
+                    return True
+                if p.strict_expiry and self._deadline_reached(p, now := self.clock.now()):
+                    return await self._expire(p, now)
+        except _WaitDeadlineReached:
+            return await self._expire(p, self.clock.now())
         except UpstreamAuthError as e:
+            if p.strict_expiry and self._deadline_reached(p, now := self.clock.now()):
+                return await self._expire(p, now)
             if self._block(p, str(e)):
                 self._notify_bg(self.store.get(p.id) or p, models.BLOCKED_AUTH)
         except UpstreamToolError as e:
+            if p.strict_expiry and self._deadline_reached(p, now := self.clock.now()):
+                return await self._expire(p, now)
             return await self.complete(p, models.FAILED, {"kind": "upstream_tool_error", "error": str(e)})
         except UpstreamError as e:
+            if p.strict_expiry and self._deadline_reached(p, now := self.clock.now()):
+                return await self._expire(p, now)
             self._backoff(p, str(e))
         except Exception as e:  # noqa: BLE001 — a bad park must not stop the loop
             log.exception("park %s: unexpected error", p.id)
             self._backoff(p, f"{type(e).__name__}: {e}")
         return False
+
+    @staticmethod
+    def _deadline_reached(p: Parked, now: float) -> bool:
+        return p.expires_at is not None and now >= p.expires_at
+
+    @asynccontextmanager
+    async def upstream_wait(self, p: Parked):
+        """Bound upstream I/O, including connection, without bounding wake dispatch."""
+        remaining = p.expires_at - self.clock.now() if p.strict_expiry and p.expires_at is not None else math.inf
+        if remaining <= 0:
+            raise _WaitDeadlineReached
+        timeout = asyncio.timeout(min(remaining, UPSTREAM_TIMEOUT_S))
+        try:
+            async with timeout:
+                yield
+        except TimeoutError:
+            if timeout.expired() and remaining <= UPSTREAM_TIMEOUT_S:
+                raise _WaitDeadlineReached from None
+            raise
+        if p.strict_expiry and self._deadline_reached(p, self.clock.now()):
+            raise _WaitDeadlineReached
+
+    @staticmethod
+    def _timer_within_deadline(p: Parked) -> bool:
+        # A capped timer can be scheduled right up to the cap. Its readiness
+        # time is known, even if the watcher processes that tick a little late.
+        return (bool(p.strict_expiry) and p.status == models.WAITING
+                and p.wait_kind == models.WAIT_TIMER and p.wake_at is not None
+                and p.expires_at is not None and p.wake_at <= p.expires_at)
+
+    def claim_expiration(self, p: Parked, now: float) -> asyncio.Task[dict[str, Any]] | None:
+        if p.status not in models.ACTIVE or p.status == models.INITIALIZING:
+            return None
+        wake = self.claim_completion(p, models.EXPIRED, p.expiry_result(now), from_status=p.status)
+        if wake is not None and p.wait_kind == models.WAIT_EVENT:
+            self.end_event_subscription_bg(p)
+        return wake
+
+    async def _expire(self, p: Parked, now: float) -> bool:
+        if p.strict_expiry and (
+            p.status in (models.ANSWERING, models.ANSWER_UNCERTAIN)
+            or (p.needs_input and p.status != models.INPUT_REQUIRED)
+        ):
+            # Input may already have reached the agent (or the answer the server).
+            # End the wait without another delivery.
+            if not self.store.expire_deferred_input(p, now, p.expiry_result(now)):
+                return False
+            self.handles.pop(p.id, None)
+            self._notify_bg(self.store.get(p.id) or p, models.EXPIRED)
+            return True
+        wake = self.claim_expiration(p, now)
+        if wake is None:
+            return False
+        await self._await_wake(p.id, wake)
+        return True
 
     # -- notifications -------------------------------------------------------------
 
@@ -216,9 +277,16 @@ class Watcher:
         settled = self.store.report_relay_job(job_id, tenant, user_id, ok, report, self.clock.now())
         if settled is None:
             raise KeyError(f"no matching relay report or open job {job_id!r}")
-        if not ok and settled.updated_park is not None:
-            self._notify_bg(settled.updated_park, models.WAKE_FAILED)
+        if settled.updated_park is not None:
+            self._after_relay_settlement(settled.updated_park, settled.expired_input)
         return {"job": job_id, "closed": True, "park_updated": bool(settled.job["report_park_updated"])}
+
+    def _after_relay_settlement(self, p: Parked, expired_input: bool) -> None:
+        if expired_input:
+            self.handles.pop(p.id, None)
+            self._notify_bg(p, models.EXPIRED)
+        elif p.status == models.WAKE_FAILED:
+            self._notify_bg(p, models.WAKE_FAILED)
 
     def sweep_relay_jobs(self, now: float, every_s: float = 60.0) -> int:
         """Relay jobs nobody completed in time: wakes go to wake_failed (result kept)."""
@@ -231,7 +299,7 @@ class Watcher:
                 continue
             n += 1
             if settled.updated_park is not None:
-                self._notify_bg(settled.updated_park, models.WAKE_FAILED)
+                self._after_relay_settlement(settled.updated_park, settled.expired_input)
         self._last_relay_sweep = now
         return n
 
@@ -241,16 +309,23 @@ class Watcher:
         task = self.claim_completion(p, outcome, result, final, from_status)
         if task is None:
             return False
-        if self._checks.get(p.id) is asyncio.current_task():
-            self._upstream_checks.discard(p.id)  # dispatch no longer needs an upstream check slot
-        await asyncio.shield(task)
+        await self._await_wake(p.id, task)
         return True
+
+    async def _await_wake(self, parked_id: str, wake: asyncio.Task[dict[str, Any]]) -> None:
+        if self._checks.get(parked_id) is asyncio.current_task():
+            self._upstream_checks.discard(parked_id)  # dispatch no longer needs an upstream check slot
+        await asyncio.shield(wake)
 
     def claim_completion(self, p: Parked, outcome: str, result: Any = None, final: str | None = None,
                          from_status: str | list[str] = models.WAITING) -> asyncio.Task[dict[str, Any]] | None:
         """Commit the result and schedule the dispatch before acknowledging an incoming delivery."""
         final = final or (outcome if outcome in models.TERMINAL else models.DONE)
-        fresh = self._claim_wake(p.id, from_status, result=result, outcome=final, wake_event=secrets.token_hex(16))
+        before_expiry = None
+        if p.strict_expiry and outcome != models.EXPIRED and not self._timer_within_deadline(p):
+            before_expiry = self.clock.now()
+        fresh = self._claim_wake(p.id, from_status, result=result, outcome=final,
+                                 wake_event=secrets.token_hex(16), before_expiry=before_expiry)
         if fresh is None:
             return None
         if final != models.INPUT_REQUIRED:
@@ -301,9 +376,11 @@ class Watcher:
         if p is None:
             raise KeyError(parked_id)
         if p.status in (models.ANSWERING, models.ANSWER_UNCERTAIN):
+            await self._reject_expired_input(p)
             return self._answer_state(p.id)
         if not p.needs_input:
             raise RuntimeError(f"{parked_id} is {p.status}, not input_required")
+        await self._reject_expired_input(p)
         if p.wait_kind != models.WAIT_TASK or not (p.upstream_server and p.upstream_task_id):
             raise RuntimeError(f"{parked_id} is not an upstream task park")
         if not isinstance(responses, dict) or not responses:
@@ -316,20 +393,29 @@ class Watcher:
         claimed = False
         route = self.upstream_for(p)
         try:
-            async with asyncio.timeout(UPSTREAM_TIMEOUT_S), self.upstream.operation(route) as client:
+            async with self.upstream_wait(p), self.upstream.operation(route) as client:
                 # Binding, connection, and local request validation cannot have sent an answer.
                 send = tasks_adapter.prepare_answer(client, p.upstream_task_id, responses)
+                now = self.clock.now()
                 claimed = self.store.transition(p.id, models.ANSWERABLE, models.ANSWERING,
-                                                expected_attempt=p.wake_attempt, last_error=None)
+                                                expected_attempt=p.wake_attempt, last_error=None,
+                                                before_expiry=now if p.strict_expiry else None)
                 if not claimed:
+                    await self._reject_expired_input(p)
                     return self._answer_state(p.id)
                 await send()
-                if not self.store.transition(
-                    p.id, models.ANSWERING, models.WAITING, expected_attempt=p.wake_attempt,
-                    result=None, outcome=None, last_error=None, finalized_at=None,
-                    next_poll_at=max(self.clock.now() + p.poll_interval_s, p.next_poll_at), attempts=0,
-                ):
-                    return self._answer_state(p.id)
+            now = self.clock.now()
+            if not self.store.transition(
+                p.id, models.ANSWERING, models.WAITING, expected_attempt=p.wake_attempt,
+                result=None, outcome=None, last_error=None, finalized_at=None,
+                next_poll_at=max(now + p.poll_interval_s, p.next_poll_at), attempts=0,
+                before_expiry=now if p.strict_expiry else None,
+            ):
+                await self._reject_expired_input(p)
+                return self._answer_state(p.id)
+        except _WaitDeadlineReached:
+            await self._reject_expired_input(p)
+            return self._answer_state(p.id)
         except asyncio.CancelledError:
             if claimed:
                 self._mark_answer_uncertain(p)
@@ -337,6 +423,7 @@ class Watcher:
         except Exception as e:
             if not claimed:
                 raise
+            await self._reject_expired_input(p)
             log.warning("park %s: tasks/update was not confirmed (%s)", p.id, type(e).__name__)
             self._mark_answer_uncertain(p)
             return self._answer_state(p.id)
@@ -357,12 +444,25 @@ class Watcher:
             out["next"] = ANSWER_UNCERTAIN_MESSAGE
         return out
 
+    async def _reject_expired_input(self, p: Parked) -> None:
+        if p.strict_expiry:
+            p = self.store.get(p.id) or p
+            if self._deadline_reached(p, now := self.clock.now()):
+                if p.needs_input or p.status in (models.ANSWERING, models.ANSWER_UNCERTAIN):
+                    await self._expire(p, now)
+                raise ValueError(f"{p.id} has expired; the upstream wait cannot continue")
+
     async def retry_wake(self, parked_id: str) -> dict[str, Any]:
         p = self.store.get(parked_id)
         if p is None:
             raise KeyError(parked_id)
-        claimed = self._claim_wake(p.id, models.WAKE_FAILED)
+        if p.needs_input:
+            await self._reject_expired_input(p)
+        claimed = self._claim_wake(p.id, models.WAKE_FAILED,
+                                   before_expiry=self.clock.now() if p.strict_expiry and p.needs_input else None)
         if claimed is None:
+            if p.needs_input:
+                await self._reject_expired_input(p)
             raise RuntimeError(f"{parked_id} is {p.status}, not wake_failed")
         final = claimed.outcome or (models.DONE if claimed.result is not None else models.FAILED)
         shown = final if final != models.INPUT_REQUIRED else models.INPUT_REQUIRED
@@ -435,7 +535,7 @@ class Watcher:
         args = dict(p.check_args or {})
         if args.get("delivery") == "webhook":
             # Deliveries complete the park through the webhook receiver; here we only renew.
-            async with asyncio.timeout(UPSTREAM_TIMEOUT_S), self.upstream.operation(self.upstream_for(p)) as client:
+            async with self.upstream_wait(p), self.upstream.operation(self.upstream_for(p)) as client:
                 sub = await events_adapter.subscribe_webhook(
                     client, p.check_tool, args.get("arguments"), args["webhook_url"], p.webhook_secret or "",
                     args.get("cursor"), EVENT_TTL_MS)
@@ -456,7 +556,7 @@ class Watcher:
                                          next_poll_at=self.event_renew_at(sub.refresh_before, self.clock.now())):
                 self.end_event_subscription_bg(p)  # deleted, cancelled or completed while awaiting renewal
             return False
-        async with asyncio.timeout(UPSTREAM_TIMEOUT_S), self.upstream.operation(self.upstream_for(p)) as client:
+        async with self.upstream_wait(p), self.upstream.operation(self.upstream_for(p)) as client:
             res = await events_adapter.poll(client, p.check_tool, args.get("arguments"), args.get("cursor"),
                                             max_events=1)
         if res.events:
@@ -500,10 +600,16 @@ class Watcher:
         return task
 
     async def _wake(self, p: Parked, outcome: str, final: str, notify_success: bool) -> dict[str, Any]:
+        now = self.clock.now()
+        input_wake = p.strict_expiry and p.needs_input
+        if input_wake and self._deadline_reached(p, now):
+            await self._expire(p, now)
+            return {"ok": False, "error": "park expired before the input wake"}
         prompt = build_prompt(p, outcome)
         ctx = WakeContext(parked=p, outcome=outcome, prompt=prompt)
         if not self.store.transition(p.id, models.WAKING, models.WAKING,
-                                     expected_attempt=p.wake_attempt, wake_started_at=self.clock.now()):
+                                     expected_attempt=p.wake_attempt, wake_started_at=now,
+                                     before_expiry=now if input_wake else None):
             return {"ok": False, "error": "wake no longer current"}
         try:
             report = await self._waker_for(p).fire(ctx)
@@ -559,7 +665,9 @@ class Watcher:
         link = report.get("wake_link")
         if link:
             fields["wake_link"] = link
-        changed = self.store.transition(p.id, models.WAKING, final, expected_attempt=p.wake_attempt, **fields)
+        changed = self.store.transition(p.id, models.WAKING, final, expected_attempt=p.wake_attempt,
+                                        before_expiry=fields["woken_at"] if p.strict_expiry and p.needs_input else None,
+                                        **fields)
         log.info("park %s woken via %s: %s", p.id, p.waker, report)
         if changed and notify_success:
             self._notify_bg(self.store.get(p.id) or p, final)
@@ -598,11 +706,12 @@ class Watcher:
         if not poll.ttl_s:
             return
         deadline = (poll.created_at or p.created_at) + poll.ttl_s
-        if p.expires_at is not None and p.expires_at <= deadline:
+        if not math.isfinite(deadline) or (p.expires_at is not None and p.expires_at <= deadline):
             return
         args = dict(p.check_args or {})
         args.update(task_ttl_s=poll.ttl_s, task_expires_at=deadline)
-        if self.store.transition(p.id, models.WAITING, models.WAITING, expires_at=deadline, check_args=args):
+        if self.store.shorten_task_expiry(p.id, deadline, args):
+            p.expires_at, p.check_args = deadline, args
             log.info("park %s: upstream task lifetime ends at %.0f; park expiry capped to match", p.id, deadline)
 
     async def _check(self, p: Parked, now: float) -> bool:
@@ -622,7 +731,7 @@ class Watcher:
 
         if p.wait_kind == models.WAIT_TICKET:
             assert p.upstream_server and p.check_tool
-            async with asyncio.timeout(UPSTREAM_TIMEOUT_S):
+            async with self.upstream_wait(p):
                 res = await self.upstream.call_tool(self.upstream_for(p), p.check_tool, p.check_args,
                                                     timeout=UPSTREAM_TIMEOUT_S)
             status, result = classify_ticket(res)
@@ -638,7 +747,7 @@ class Watcher:
             route = self.upstream_for(p)
             handle = self.handles.get(p.id)
             try:
-                async with asyncio.timeout(UPSTREAM_TIMEOUT_S):
+                async with self.upstream_wait(p):
                     if handle is not None and not isinstance(handle, tasks_adapter.TaskRef):
                         poll = await tasks_adapter.poll(handle)
                     else:
@@ -658,6 +767,8 @@ class Watcher:
                     self.handles.pop(p.id, None)
                 raise
             self._apply_task_ttl(p, poll)
+            if p.strict_expiry and self._deadline_reached(p, checked_at := self.clock.now()):
+                return await self._expire(p, checked_at)
             if poll.status == tasks_adapter.WORKING:
                 self._schedule(p, at_least=poll.poll_interval_s)
                 return False

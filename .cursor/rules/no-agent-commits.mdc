@@ -1,0 +1,10 @@
+---
+description: Only the user may create Git commits in this repository.
+alwaysApply: true
+---
+
+# Do not commit
+
+Never create or amend a Git commit in this repository. Do not run `git commit`,
+use a tool that commits on your behalf, or run a command that automatically
+creates a commit. Leave changes for the user to review and commit.
