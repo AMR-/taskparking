@@ -16,6 +16,7 @@ from fastmcp_tasks import call_tool_task
 
 from taskparking_server import STRICT, CallbackRejected
 from taskparking_server.callbacks import check_callback
+from taskparking_server.store import NewTicket
 
 DEMO = Path(__file__).resolve().parents[3] / "examples" / "delay_server" / "server.py"
 
@@ -80,7 +81,7 @@ async def test_delay_server_ticket_limit_admits_first_and_releases_cancelled_slo
 
 
 @pytest.mark.parametrize(("path", "status"), [
-    ("delay", "done"), ("delay_until", "failed"), ("cancel", "failed"), ("legacy", "done"),
+    ("delay", "done"), ("delay_until", "failed"), ("cancel", "failed"), ("recover", "done"),
 ])
 async def test_delay_callback_observes_committed_terminal_ticket(tmp_path, monkeypatch, path, status):
     demo = _load_demo(tmp_path, monkeypatch, callback_policy="local")
@@ -88,7 +89,6 @@ async def test_delay_callback_observes_committed_terminal_ticket(tmp_path, monke
     key = bytes(range(32))
     secret = "whsec_" + base64.b64encode(key).decode()
     received = []
-    posted = threading.Event()
 
     class Receiver(BaseHTTPRequestHandler):
         def do_POST(self):  # noqa: N802
@@ -102,10 +102,9 @@ async def test_delay_callback_observes_committed_terminal_ticket(tmp_path, monke
             signed = f"{self.headers['webhook-id']}.{self.headers['webhook-timestamp']}.".encode() + body
             expected = "v1," + base64.b64encode(hmac.digest(key, signed, hashlib.sha256)).decode()
             received.append((event, row, self.headers["webhook-signature"] == expected))
-            self.send_response(410 if path == "legacy" else 200)
+            self.send_response(410 if path == "recover" else 200)
             self.send_header("Content-Length", "0")
             self.end_headers()
-            posted.set()
 
         def log_message(self, *_args):
             pass
@@ -116,19 +115,15 @@ async def test_delay_callback_observes_committed_terminal_ticket(tmp_path, monke
         try:
             url = f"http://127.0.0.1:{receiver.server_port}/callback"
             mcp, pk = demo["mcp"], demo["parkable"]
-            if path == "legacy":
-                legacy = pk.store.create("delay", {
-                    "seconds": 0, "payload": "original", "callback_url": url, "callback_secret": secret,
-                }, continuation="step-3")
-                terminal = pk.store.create("delay", {"callback_url": url, "callback_secret": secret})
-                assert pk.store.finish(terminal.id, "done", result={"old": True})
+            if path == "recover":
+                orphan = await pk.store.create(NewTicket(
+                    "delay", {"seconds": 0, "payload": "original"}, style="managed",
+                    callback_url=url, callback_secret=secret, continuation="step-3",
+                ))
                 mcp, pk = demo["create_server"]()
-                assert pk.store.get(terminal.id).args == {}
-                assert pk.store.get(terminal.id).check_response()["result"] == {"old": True}
-                assert pk.store.get(legacy.id).args == {"seconds": 0, "payload": "original"}
             async with Client(mcp) as client:
-                if path == "legacy":
-                    ticket_id = legacy.id
+                if path == "recover":
+                    ticket_id = orphan.id
                     await client.call_tool("check_ticket", {"ticket_id": ticket_id})  # recover the orphan
                 else:
                     name = "start_delay_until" if path == "delay_until" else "start_delay"
@@ -140,11 +135,13 @@ async def test_delay_callback_observes_committed_terminal_ticket(tmp_path, monke
                     })).data
                     ticket_id = start["ticket_id"]
                     assert start["continuation"] == "step-3"
-                    assert "callback_secret" not in pk.store.get(ticket_id).args
+                    assert {"callback_url", "callback_secret"}.isdisjoint((await pk.store.get(ticket_id)).args)
                     if path == "cancel":
                         assert (await client.call_tool("cancel_ticket", {"ticket_id": ticket_id})).data["cancelled"]
-                assert await asyncio.to_thread(posted.wait, 2)
-                await pk.drain_callbacks(timeout=2)
+                async with asyncio.timeout(3):
+                    while (await pk.store.get(ticket_id)).status == "pending":
+                        await asyncio.sleep(0.01)
+                    await pk.deliver_pending(limit=1)
                 check = (await client.call_tool("check_ticket", {"ticket_id": ticket_id})).data
         finally:
             receiver.shutdown()
@@ -157,7 +154,9 @@ async def test_delay_callback_observes_committed_terminal_ticket(tmp_path, monke
     assert check["continuation"] == "step-3"
     if status == "done":
         assert json.loads(result) == check["result"] and "callback" not in check["result"]
+        if path == "recover":
+            assert check["result"]["payload"] == "original"
     else:
         assert error == check["error"]
-    stored = pk.store.get(ticket_id)
+    stored = await pk.store.get(ticket_id)
     assert stored.callback_url is None and stored.callback_secret is None

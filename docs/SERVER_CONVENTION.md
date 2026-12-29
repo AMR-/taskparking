@@ -144,10 +144,11 @@ apply corresponding policies to both MCP tool names there.
 `cancel_ticket(ticket_id)` asks the server to stop the work. It returns
 `{"cancelled": true}` when the worker observed cancellation and the ticket
 is now `failed` (with an `error` saying it was cancelled). `Parkable`
-returns `{"cancelled": false}` if the ticket is terminal, unknown or not
-supervised by the receiving worker. It may add `"cancellation_requested":
-true` while the local task is still stopping. Check again for the outcome;
-stopping the Python task doesn't guarantee cancellation of external jobs.
+returns `{"cancelled": false}` for a terminal or unknown ticket. Managed
+cancellation may add `"cancellation_requested": true` while the worker is
+still stopping. For an external ticket, supply an `on_cancel` handler that
+can cancel the backend job. Check again for the outcome; stopping a Python
+task doesn't guarantee cancellation of external jobs.
 
 ## Level 3: push completion
 
@@ -184,14 +185,14 @@ arguments. When the ticket becomes terminal, the server POSTs one
   receiver already has it or no longer wants it.
 - Push is in addition to the check tool, never instead of it.
 
-`Parkable` sends callbacks on a best-effort basis after committing a ticket
-as done or failed, including cancellation. The callback data is the
-persisted check response; delivery success is not part of that outcome.
-There is no durable delivery outbox; check the ticket if a callback is
-missed, including during server shutdown. Keep the
-database directory private to the server user: callback URLs and secrets are
-stored unencrypted while needed. Clearing delivery fields does not erase
-historical bytes from backups or SQLite sidecars.
+`Parkable` queues callbacks in an outbox as part of committing a terminal
+ticket, including cancellation. With durable storage, pending callbacks can
+be retried across restarts within the delivery policy. An attempted delivery
+may repeat with the same `webhook-id`; delivery success is not part of the
+ticket outcome. Check the ticket if a callback is missed. Keep the database
+directory private to the server user: callback URLs and secrets are stored
+unencrypted while needed. Clearing delivery fields does not erase historical
+bytes from backups or SQLite sidecars.
 
 A TaskParking client creates a webhook park; its reply has
 `callback: {"callback_url": ..., "callback_secret": ...}` to pass straight
@@ -205,7 +206,9 @@ This is the Events webhook format registered a different way: through the
 start tool's arguments, over the caller's own signed-in connection, for one
 event. A server that also offers `events/subscribe` for `ticket.finished`
 (below) sends the same body. `taskparking_server.callbacks.send_ticket_callback`
-implements all of the above for any server, with any storage.
+implements the POST and retry policy for any server. When called directly,
+it does not persist deliveries; use your own outbox if you need retries
+across restarts.
 
 ## Level 4: MCP Tasks
 
@@ -219,7 +222,9 @@ report the same outcome.
 configured, unregistered extension instance to `tasks=` or `events=`,
 or pass `False` to skip installing it. Duplicate explicit registrations
 fail at setup. Both extension packages are dependencies even when a
-server disables their features.
+server disables their features. Only managed `@parkable.tool()` tools
+support native Tasks; an external start tool is ticket-only. Native Docket
+Tasks and tickets are separate executions, not two views of the same job.
 
 ## Continuation (v1.1, optional)
 
@@ -259,14 +264,14 @@ ticket without polling the check tool:
   the ticket once in case it finished first.
 
 `taskparking-server` registers it automatically unless Events are disabled.
-With FastMCP 4.2.7 the reader runs as the caller for poll and push, and as
-the registered subscriber for webhook delivery. Owner resolution should
-use verified claims, not the bearer string (which isn't available to the
-webhook worker). A server with its own database implements `FinishedTickets`
-(two methods: the current position, and "this ticket's finish after this
-cursor") and calls `add_ticket_events(events_extension, your_store)`.
-That standalone helper is local-only without a visibility lookup; a shared
-server must supply one and enable scoped reads.
+The reader runs as the caller for poll and push. For webhook delivery,
+`fastmcp-events` restores the verified subscriber claims but supplies an
+empty bearer token. Use the claims to resolve the ticket owner. A server
+that publishes Events directly implements async `FinishedTickets` methods
+(`finished_head()` and `finished_after(ticket_id, cursor, limit)`) and calls
+`add_ticket_events(events_extension, your_store)`. On an authenticated
+server, pass `scoped=True` and an async `lookup` that enforces the same
+visibility as the check tool.
 
 ## Operational rules
 
@@ -276,17 +281,21 @@ server must supply one and enable scoped reads.
   fail fast with an authentication error. `require_noninteractive()` raises
   `NonInteractiveError`; inside a `Parkable` background operation this
   becomes a terminal failed ticket, not an interactive prompt.
-- **Recover safely.** `Parkable` takes over an abandoned ticket only if its
-  observed worker and heartbeat still match. A recovery hook receives the
-  new lease and must finish under it or hand off one unstarted coroutine via
-  `run_in_background(ticket, coro)` before returning. Automatic
+- **Recover safely.** `Parkable` takes over an abandoned managed ticket
+  only if its observed worker and heartbeat still match. A recovery hook
+  must call `await parkable.finish(ticket.id, result=...)` or
+  `await parkable.fail(ticket.id, error=...)` under the new lease, or hand
+  off one unstarted coroutine via `run_in_background(ticket, coro)` before
+  returning. Automatic
   `rerun_on_restart=True` is opt-in and limited to snapshots whose bound
   arguments are JSON values: null, booleans, strings, numbers (finite),
   lists and objects with string keys. Older or typed snapshots, such as
   `datetime` or tuple arguments, need a recovery hook. Keep the tool's
   signature and input contract compatible with its stored snapshots.
   Use reattachment or idempotent work: a lease fences the local result,
-  not an external side effect from an unreachable worker.
+  not an external side effect from an unreachable worker. External
+  tickets have no lease or takeover; their backend is responsible for
+  reporting a terminal result.
 - **Start tools must be fast.** Do the slow part after returning the
   ticket.
 - **Results are data.** Clients show results to models labelled as

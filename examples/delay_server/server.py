@@ -101,6 +101,7 @@ def _started_at() -> float:
     ticket = current_ticket()
     return ticket.created_at if ticket is not None else time.time()
 
+
 async def recover(ticket: Ticket, pk: Parkable) -> None:
     args = ticket.args
     if ticket.tool == "delay":
@@ -108,7 +109,7 @@ async def recover(ticket: Ticket, pk: Parkable) -> None:
     elif ticket.tool == "delay_until":
         pk.run_in_background(ticket, _wait_until(ticket.created_at, args["at"], args.get("payload")))
     else:
-        raise ValueError(f"cannot recover {ticket.tool}")
+        await pk.fail(ticket.id, error=f"cannot recover {ticket.tool}")
 
 
 async def delay(seconds: float, payload: Any = None) -> dict:
@@ -149,7 +150,6 @@ def create_server(*, auth=None, ticket_principal=None):
         ticket_principal=ticket_principal,
         max_pending_tickets=MAX_PENDING,
     )
-    tickets.store.migrate_callback_arguments("delay", "delay_until")
     tickets.tool(poll_interval_s=5)(delay)
     tickets.tool(poll_interval_s=5)(delay_until)
     server.tool(now)

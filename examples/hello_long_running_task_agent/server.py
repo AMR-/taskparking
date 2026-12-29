@@ -36,7 +36,7 @@ async def recover(ticket, parkable):
     A real help-desk server would re-check the Slack thread here. The simulation knows the coworker
     answers `delay_s` after the question was asked, so any process can finish the job."""
     if ticket.tool != "ask_expert":
-        parkable.store.finish(ticket.id, status="failed", error=f"cannot recover {ticket.tool}")
+        await parkable.fail(ticket.id, error=f"cannot recover {ticket.tool}")
         return
     due = ticket.created_at + int(ticket.args.get("delay_s", 120))
 

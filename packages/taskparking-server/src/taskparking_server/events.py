@@ -6,7 +6,7 @@ finishes. Its `data` is what `check_ticket` returns. FastMCP's Events extension
 webhook; this module only reads.
 
 Storage is yours: implement `FinishedTickets` over your own database and pass it to
-`add_ticket_events`. `TicketStore` (Parkable's SQLite store) implements it.
+`add_ticket_events`. Every Parkable `TicketStore` implements it.
 
 Cursors are positions in the order tickets finish. Like every Events subscription, a
 new one starts "from now": subscribe first, then call `check_ticket` once, in case the
@@ -15,7 +15,6 @@ ticket finished before you subscribed.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
@@ -23,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 from taskparking_server.callbacks import TICKET_FINISHED
 
 if TYPE_CHECKING:
-    from taskparking_server.tickets import Ticket
+    from taskparking_server.store import Ticket
 
 MAX_EVENTS = 10
 
@@ -36,17 +35,20 @@ class FinishedTicket:
 
 
 class _StoredFinish(Protocol):
-    finished_seq: int | None
-    updated_at: float
+    @property
+    def finished_seq(self) -> int | None: ...
+
+    @property
+    def updated_at(self) -> float: ...
 
     def check_response(self) -> dict[str, Any]: ...
 
 
 class FinishedTickets(Protocol):
-    def finished_head(self) -> str:
+    async def finished_head(self) -> str:
         """The current position (the cursor for "from now")."""
 
-    def finished_after(self, ticket_id: str, cursor: str, limit: int) -> Sequence[FinishedTicket | _StoredFinish]:
+    async def finished_after(self, ticket_id: str, cursor: str, limit: int) -> Sequence[FinishedTicket | _StoredFinish]:
         """The ticket's finish, if it happened after `cursor`. Items are FinishedTicket, or
         objects with finished_seq, updated_at and check_response() (TicketStore's Ticket)."""
 
@@ -57,12 +59,12 @@ def _item(x: FinishedTicket | _StoredFinish) -> FinishedTicket:
     return FinishedTicket(seq=str(x.finished_seq), check_response=x.check_response(), finished_at=x.updated_at)
 
 
-def read_ticket_finished(source: FinishedTickets, ticket_id: str, cursor: str | None,
-                         max_events: int | None = None) -> tuple[list[dict[str, Any]], str]:
+async def read_ticket_finished(source: FinishedTickets, ticket_id: str, cursor: str | None,
+                               max_events: int | None = None) -> tuple[list[dict[str, Any]], str]:
     """One poll: ([{"event_id", "data", "timestamp"}], next cursor). No FastMCP needed."""
     if cursor is None:
-        return [], source.finished_head()
-    items = [_item(x) for x in source.finished_after(ticket_id, cursor, max_events or MAX_EVENTS)]
+        return [], await source.finished_head()
+    items = [_item(x) for x in await source.finished_after(ticket_id, cursor, max_events or MAX_EVENTS)]
     if not items:
         return [], cursor
     events = [{"event_id": it.check_response.get("ticket_id", ticket_id), "data": it.check_response,
@@ -117,7 +119,7 @@ def add_ticket_events(events_ext: Any, source: FinishedTickets, name: str = TICK
             if ticket is None:
                 if scoped:
                     raise MCPError(-32023, "Unknown ticket")
-                return EventBatch(cursor=poll.cursor or await asyncio.to_thread(source.finished_head))
+                return EventBatch(cursor=poll.cursor or await source.finished_head())
             if scoped:
                 # There is at most one occurrence. Avoid exposing a store-wide
                 # finish counter to authenticated principals.
@@ -133,7 +135,7 @@ def add_ticket_events(events_ext: Any, source: FinishedTickets, name: str = TICK
                     timestamp=datetime.fromtimestamp(ticket.updated_at, tz=timezone.utc),
                 )], cursor="1")
         try:
-            found, cursor = await asyncio.to_thread(read_ticket_finished, source, ticket_id, poll.cursor, poll.max_events)
+            found, cursor = await read_ticket_finished(source, ticket_id, poll.cursor, poll.max_events)
         except ValueError:
             raise MCPError(INVALID_PARAMS, "Invalid ticket event cursor") from None
         return EventBatch(

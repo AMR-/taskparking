@@ -83,9 +83,6 @@ on = ["done", "failed", "expired", "input_required", "wake_failed", "blocked_aut
 webhook_secret = "${TASKPARKING_NOTIFY_SECRET}"   # signs webhook contacts and webhook routes
 ```
 
-If migrating a config with `[wakers.notify]`, move its delivery settings to
-`[notify]`, the contacts file, and any routes below.
-
 ## 4. Methods and routes
 
 TaskParking delivers four methods itself:

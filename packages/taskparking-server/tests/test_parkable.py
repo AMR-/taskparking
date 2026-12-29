@@ -5,12 +5,13 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 from datetime import datetime, timezone
 
 import pytest
 
-from taskparking_server import NonInteractiveError, TicketStore, is_watcher, require_noninteractive
+from taskparking_server import NonInteractiveError, is_watcher, require_noninteractive
+from taskparking_server.store import NewTicket
+from taskparking_server.tickets import SQLiteTicketStore
 
 fastmcp = pytest.importorskip("fastmcp")
 from fastmcp import Client, FastMCP  # noqa: E402
@@ -72,9 +73,15 @@ async def test_ticket_survives_fresh_process(tmp_path):
     path = tmp_path / "tickets.sqlite"
     created = subprocess.run(
         [sys.executable, "-c",
-         "import sys; from taskparking_server import TicketStore; "
-         "s = TicketStore(sys.argv[1]); t = s.create('work', {'n': 1}); "
-         "assert s.finish(t.id, status='done', result={'ok': True}); print(t.id)", str(path)],
+         "import asyncio, sys\n"
+         "from taskparking_server.store import NewTicket\n"
+         "from taskparking_server.tickets import SQLiteTicketStore\n"
+         "async def main():\n"
+         "    store = SQLiteTicketStore(sys.argv[1])\n"
+         "    t = await store.create(NewTicket('work', {'n': 1}, style='managed'))\n"
+         "    assert (await store.finish(t.id, 'done', result={'ok': True})).status == 'done'\n"
+         "    print(t.id)\n"
+         "asyncio.run(main())", str(path)],
         check=True, capture_output=True, text=True, timeout=10,
     )
     ticket_id = created.stdout.strip()
@@ -94,9 +101,9 @@ async def test_ticket_survives_fresh_process(tmp_path):
 
 async def test_interrupted_start_before_commit_does_not_dispatch(tmp_path, monkeypatch):
     mcp = FastMCP("interrupted-start")
-    pk = Parkable(mcp, tmp_path / "interrupted.sqlite", callbacks=None)
-    writing = threading.Event()
-    release = threading.Event()
+    pk = Parkable(mcp, store_path=tmp_path / "interrupted.sqlite", callbacks=None)
+    writing = asyncio.Event()
+    release = asyncio.Event()
     original_create = pk.store.create
     written = []
     calls = []
@@ -106,10 +113,10 @@ async def test_interrupted_start_before_commit_does_not_dispatch(tmp_path, monke
         calls.append(True)
         return {}
 
-    def create(*args, **kwargs):
+    async def create(*args, **kwargs):
         writing.set()
-        assert release.wait(2)
-        t = original_create(*args, **kwargs)
+        await asyncio.wait_for(release.wait(), 2)
+        t = await original_create(*args, **kwargs)
         written.append(t.id)
         return t
 
@@ -117,16 +124,16 @@ async def test_interrupted_start_before_commit_does_not_dispatch(tmp_path, monke
     start = await mcp.get_tool("start_work")
     request = asyncio.create_task(start.fn())
     try:
-        assert await asyncio.to_thread(writing.wait, 2)
+        await asyncio.wait_for(writing.wait(), 2)
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
             await request
     finally:
         release.set()
     async with asyncio.timeout(2):
-        while not written or pk.store.get(written[0]).status == "pending":
+        while not written or (await pk.store.get(written[0])).status == "pending":
             await asyncio.sleep(0.01)
-    assert pk.store.get(written[0]).error == "start interrupted before dispatch"
+    assert (await pk.store.get(written[0])).error == "start interrupted before dispatch"
     assert calls == []
 
 
@@ -146,7 +153,8 @@ async def test_live_owners_ticket_is_not_stolen(tmp_path):
     """Regression: a second instance must not fail a ticket another live process is working on."""
     path = tmp_path / "tickets.sqlite"
     live_owner = f"{socket.gethostname()}:{os.getpid()}:other"   # this PID is alive
-    t = TicketStore(path).create("work", {"n": 1}, owner=live_owner)
+    store = SQLiteTicketStore(path)
+    t = await store.create(NewTicket("work", {"n": 1}, style="managed", lease_owner=live_owner))
     mcp, _ = _server(path)
     async with Client(mcp) as c:
         chk = _data(await c.call_tool("check_ticket", {"ticket_id": t.id}))
@@ -154,12 +162,14 @@ async def test_live_owners_ticket_is_not_stolen(tmp_path):
             "ticket_id": t.id, "cancelled": False,
         }
     assert chk["status"] == "pending"
-    assert TicketStore(path).get(t.id).owner == live_owner
+    assert (await store.get(t.id)).lease_owner == live_owner
 
 
 async def test_dead_pid_owner_is_failed_without_recovery(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    t = TicketStore(path).create("work", {"n": 1}, owner=f"{socket.gethostname()}:{_dead_pid()}:x")
+    t = await SQLiteTicketStore(path).create(NewTicket(
+        "work", {"n": 1}, style="managed", lease_owner=f"{socket.gethostname()}:{_dead_pid()}:x",
+    ))
     mcp, _ = _server(path)
     async with Client(mcp) as c:
         chk = _data(await c.call_tool("check_ticket", {"ticket_id": t.id}))
@@ -168,8 +178,10 @@ async def test_dead_pid_owner_is_failed_without_recovery(tmp_path):
 
 async def test_stale_heartbeat_from_other_host_is_orphaned(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    store = TicketStore(path)
-    t = store.create("work", {"n": 2}, owner="some-other-host:123:x")
+    store = SQLiteTicketStore(path)
+    t = await store.create(NewTicket(
+        "work", {"n": 2}, style="managed", lease_owner="some-other-host:123:x", replayable=True,
+    ))
     mcp, _ = _server(path, rerun_on_restart=True, stale_after_s=60)
     async with Client(mcp) as c:
         assert _data(await c.call_tool("check_ticket", {"ticket_id": t.id}))["status"] == "pending"  # fresh heartbeat
@@ -182,7 +194,10 @@ async def test_stale_heartbeat_from_other_host_is_orphaned(tmp_path):
 
 async def test_recover_hook_resumes_work(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    t = TicketStore(path).create("work", {"n": 3}, owner=f"{socket.gethostname()}:{_dead_pid()}:x")
+    store = SQLiteTicketStore(path)
+    t = await store.create(NewTicket(
+        "work", {"n": 3}, style="managed", lease_owner=f"{socket.gethostname()}:{_dead_pid()}:x",
+    ))
     seen = []
 
     async def recover(ticket, parkable):
@@ -200,12 +215,14 @@ async def test_recover_hook_resumes_work(tmp_path):
         await asyncio.sleep(0.1)
         chk = _data(await c.call_tool("check_ticket", {"ticket_id": t.id}))
     assert seen == [t.id] and chk["status"] == "done" and chk["result"] == {"recovered": 3}
-    assert TicketStore(path).get(t.id).owner.startswith(pk.owner + ".")
+    assert (await store.get(t.id)).lease_owner.startswith(pk.owner + ".")
 
 
 async def test_rerun_on_restart(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    t = TicketStore(path).create("work", {"n": 5}, owner=f"{socket.gethostname()}:{_dead_pid()}:x")
+    t = await SQLiteTicketStore(path).create(NewTicket(
+        "work", {"n": 5}, style="managed", lease_owner=f"{socket.gethostname()}:{_dead_pid()}:x", replayable=True,
+    ))
     mcp, _ = _server(path, rerun_on_restart=True)
     async with Client(mcp) as c:
         await c.call_tool("check_ticket", {"ticket_id": t.id})
@@ -216,40 +233,42 @@ async def test_rerun_on_restart(tmp_path):
 
 async def test_recovery_heartbeat_is_independent_of_check_request(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    stored = TicketStore(path)
-    old = stored.create("work", {"n": 3}, owner=f"{socket.gethostname()}:{_dead_pid()}:x")
+    stored = SQLiteTicketStore(path)
+    old = await stored.create(NewTicket(
+        "work", {"n": 3}, style="managed", lease_owner=f"{socket.gethostname()}:{_dead_pid()}:x",
+    ))
     release = asyncio.Event()
     entered = asyncio.Event()
 
     async def recover(ticket, pk):
         entered.set()
         await release.wait()
-        assert pk.store.finish(ticket.id, status="done", result={"recovered": True})
+        await pk.finish(ticket.id, result={"recovered": True})
 
     mcp, pk = _server(path, recover=recover, heartbeat_s=0.01, stale_after_s=1)
     args = {"ticket_id": old.id}
     async with Client(mcp) as c:
         assert (await c.call_tool("check_ticket", args)).data["status"] == "pending"
     await asyncio.wait_for(entered.wait(), 2)
-    claimed = stored.get(old.id)
-    assert claimed.owner.startswith(pk.owner + ".")
+    claimed = await stored.get(old.id)
+    assert claimed.lease_owner.startswith(pk.owner + ".")
     async with asyncio.timeout(2):
-        while stored.get(old.id).heartbeat_at == claimed.heartbeat_at:
+        while (await stored.get(old.id)).heartbeat_at == claimed.heartbeat_at:
             await asyncio.sleep(0.01)
     release.set()
     async with asyncio.timeout(2):
-        while stored.get(old.id).status == "pending":
+        while (await stored.get(old.id)).status == "pending":
             await asyncio.sleep(0.01)
-    assert stored.get(old.id).result == {"recovered": True}
+    assert (await stored.get(old.id)).result == {"recovered": True}
 
 
 async def test_recovery_without_finishing_or_handoff_becomes_terminal(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    stored = TicketStore(path)
-    old = stored.create("work", {"n": 3})
+    stored = SQLiteTicketStore(path)
+    old = await stored.create(NewTicket("work", {"n": 3}, style="managed"))
 
     async def recover(ticket, pk):
-        assert ticket.owner is not None
+        assert ticket.lease_owner is not None
 
     mcp, _ = _server(path, recover=recover)
     args = {"ticket_id": old.id}
@@ -264,7 +283,7 @@ async def test_recovery_without_finishing_or_handoff_becomes_terminal(tmp_path):
 
 async def test_recovery_cancellation_distinguishes_request_from_finished_cleanup(tmp_path):
     path = tmp_path / "tickets.sqlite"
-    old = TicketStore(path).create("work", {"n": 3})
+    old = await SQLiteTicketStore(path).create(NewTicket("work", {"n": 3}, style="managed"))
     entered = asyncio.Event()
     stopping = asyncio.Event()
     release_cleanup = asyncio.Event()
@@ -285,19 +304,21 @@ async def test_recovery_cancellation_distinguishes_request_from_finished_cleanup
         try:
             reply = (await c.call_tool("cancel_ticket", args)).data
             assert reply == {**args, "cancelled": False, "cancellation_requested": True}
-            assert stopping.is_set() and pk.store.get(old.id).status == "pending"
+            pending = await pk.store.get(old.id)
+            assert stopping.is_set() and pending.status == "pending"
+            assert pending.cancel_requested and not pending.cancelled
         finally:
             release_cleanup.set()
         async with asyncio.timeout(2):
-            while pk.store.get(old.id).status == "pending":
+            while (finished := await pk.store.get(old.id)).status == "pending":
                 await asyncio.sleep(0.01)
-        assert pk.store.get(old.id).error == "cancelled"
+        assert finished.cancelled and finished.error == "cancelled"
 
 
 async def test_rerun_refuses_typed_snapshot_instead_of_changing_types(tmp_path):
     path = tmp_path / "tickets.sqlite"
     mcp = FastMCP("typed")
-    pk = Parkable(mcp, path, rerun_on_restart=True)
+    pk = Parkable(mcp, store_path=path, rerun_on_restart=True)
     calls = []
 
     @pk.tool()
@@ -307,12 +328,12 @@ async def test_rerun_refuses_typed_snapshot_instead_of_changing_types(tmp_path):
 
     async with Client(mcp) as c, asyncio.timeout(2):
         first = (await c.call_tool("start_work", {"at": "2026-01-02T03:04:05Z"})).data
-        while pk.store.get(first["ticket_id"]).status == "pending":
+        while (await pk.store.get(first["ticket_id"])).status == "pending":
             await asyncio.sleep(0.01)
-        finished = pk.store.get(first["ticket_id"])
+        finished = await pk.store.get(first["ticket_id"])
         assert finished.result == {"year": 2026} and not finished.replayable
         assert calls == [datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)]
-        t = pk.store.create("work", {"at": calls[0]})
+        t = await pk.store.create(NewTicket("work", {"at": calls[0]}, style="managed"))
         assert not t.replayable
         check = (await c.call_tool("check_ticket", {"ticket_id": t.id})).data
         assert check["status"] == "failed" and "not replayable" in check["error"]
@@ -322,7 +343,7 @@ async def test_rerun_refuses_typed_snapshot_instead_of_changing_types(tmp_path):
 async def test_rerun_refuses_snapshot_from_a_different_signature(tmp_path):
     path = tmp_path / "changed-signature.sqlite"
     mcp = FastMCP("changed-signature")
-    pk = Parkable(mcp, path, rerun_on_restart=True)
+    pk = Parkable(mcp, store_path=path, rerun_on_restart=True)
     calls = []
 
     @pk.tool()
@@ -330,7 +351,9 @@ async def test_rerun_refuses_snapshot_from_a_different_signature(tmp_path):
         calls.append(n)
         return mode
 
-    ticket = pk.store.create("work", {"n": 5, "old_mode": "configured"})
+    ticket = await pk.store.create(NewTicket(
+        "work", {"n": 5, "old_mode": "configured"}, style="managed", replayable=True,
+    ))
     assert ticket.replayable
     async with Client(mcp) as c:
         check = (await c.call_tool("check_ticket", {"ticket_id": ticket.id})).data
@@ -346,13 +369,13 @@ def test_extension_registration_failure_is_not_silenced(ext):
     mcp = FastMCP("extensions")
     mcp.add_extension(TasksExtension() if ext == "tasks" else EventsExtension())
     with pytest.raises(ValueError, match="already registered"):
-        Parkable(mcp, ":memory:", tasks=ext == "tasks", events=ext == "events", callbacks=None)
+        Parkable(mcp, store_path=":memory:", tasks=ext == "tasks", events=ext == "events", callbacks=None)
 
 
 @pytest.mark.parametrize("option", ["tasks", "events"])
 def test_extension_flags_reject_accidental_truthy_values(option):
     with pytest.raises(TypeError, match=f"{option} must be a bool"):
-        Parkable(FastMCP("extensions"), ":memory:", **{option: "false"})
+        Parkable(FastMCP("extensions"), store_path=":memory:", **{option: "false"})
 
 
 async def test_explicit_events_extension_serves_ticket_type():
@@ -361,7 +384,7 @@ async def test_explicit_events_extension_serves_ticket_type():
 
     mcp = FastMCP("explicit-extensions")
     events = EventsExtension()
-    pk = Parkable(mcp, ":memory:", tasks=TasksExtension(), events=events)
+    pk = Parkable(mcp, store_path=":memory:", tasks=TasksExtension(), events=events)
     assert pk.tasks_enabled and pk.events_ext is events
     async with Client(mcp, extensions=[EventsClientExtension()]) as c:
         assert {event.name for event in await list_events(c)} == {"ticket.finished"}
@@ -369,7 +392,7 @@ async def test_explicit_events_extension_serves_ticket_type():
 
 async def test_start_output_schema_does_not_inherit_scalar_result(tmp_path):
     mcp = FastMCP("signature")
-    parkable = Parkable(mcp, tmp_path / "schema.sqlite", events=False, callbacks=None)
+    parkable = Parkable(mcp, store_path=tmp_path / "schema.sqlite", events=False, callbacks=None)
 
     @parkable.tool()
     async def work(continuation: str) -> str:
@@ -403,7 +426,7 @@ def test_watcher_env(monkeypatch):
 async def test_noninteractive_background_tool_becomes_failed_ticket(tmp_path, monkeypatch):
     monkeypatch.setenv("TASKPARKING_WATCHER", "1")
     mcp = FastMCP("noninteractive")
-    pk = Parkable(mcp, tmp_path / "noninteractive.sqlite")
+    pk = Parkable(mcp, store_path=tmp_path / "noninteractive.sqlite")
 
     @pk.tool()
     async def work() -> dict:

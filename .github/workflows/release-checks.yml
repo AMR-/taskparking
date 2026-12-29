@@ -24,6 +24,8 @@ jobs:
       - run: uv sync --frozen
       - run: uv run --no-sync pytest -q -ra --strict-config
       - run: uv run --no-sync ruff check .
+      - name: Check both Approval Desk ticket tools
+        run: uv run --no-sync python -m examples.approval_desk.check
       - name: Check smoke script syntax
         run: for script in examples/smoke/*.sh; do bash -n "$script" || exit; done
 

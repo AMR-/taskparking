@@ -25,7 +25,9 @@ from fastmcp_events import (
 from mcp.shared.exceptions import MCPError
 from starlette.responses import JSONResponse
 
-from taskparking_server import Parkable, TicketStore
+from taskparking_server import Parkable
+from taskparking_server.store import NewTicket
+from taskparking_server.tickets import SQLiteTicketStore
 
 
 @asynccontextmanager
@@ -78,7 +80,8 @@ def _certificates(tmp_path):
 
 async def test_direct_and_start_require_original_tool_policy(tmp_path):
     mcp = FastMCP("policy", auth=_verifier())
-    parkable = Parkable(mcp, tmp_path / "policy.sqlite", ticket_principal=_owner)
+    store = SQLiteTicketStore(tmp_path / "policy.sqlite")
+    parkable = Parkable(mcp, store=store, ticket_principal=_owner)
     calls = []
 
     def policy(ctx):
@@ -107,12 +110,12 @@ async def test_direct_and_start_require_original_tool_policy(tmp_path):
         ):
             result = await bob.call_tool(name, args, raise_on_error=False)
             assert result.is_error and "tool" in result.content[0].text.lower()
-        assert not calls and not parkable.store.pending()
+        assert not calls and not await store.pending()
         assert {t.name for t in await alice.list_tools()} == {"work", "start_work", "check_ticket", "cancel_ticket"}
         assert (await alice.call_tool("work", {"n": 1})).data == {"n": 1}
         start = (await alice.call_tool("start_work", {"n": 2})).data
         async with asyncio.timeout(2):
-            while parkable.store.get(start["ticket_id"]).status == "pending":
+            while (await store.get(start["ticket_id"])).status == "pending":
                 await asyncio.sleep(0.01)
         assert calls == [1, 2]
 
@@ -120,8 +123,8 @@ async def test_direct_and_start_require_original_tool_policy(tmp_path):
 async def test_shared_ticket_tools_and_events_scope_authenticated_owner(tmp_path):
     mcp = FastMCP("shared", auth=_verifier())
     path = tmp_path / "shared.sqlite"
-    legacy = TicketStore(path).create("work", {})
-    parkable = Parkable(mcp, path, ticket_principal=_owner)
+    legacy = await SQLiteTicketStore(path).create(NewTicket("work", {}, style="managed"))
+    parkable = Parkable(mcp, store_path=path, ticket_principal=_owner)
     release = asyncio.Event()
 
     @parkable.tool()
@@ -168,8 +171,8 @@ async def test_shared_ticket_tools_and_events_scope_authenticated_owner(tmp_path
 
 async def test_authenticated_server_without_resolver_does_not_use_local_namespace(tmp_path):
     mcp = FastMCP("unconfigured", auth=_verifier())
-    parkable = Parkable(mcp, tmp_path / "unconfigured.sqlite")
-    legacy = parkable.store.create("work", {})
+    parkable = Parkable(mcp, store_path=tmp_path / "unconfigured.sqlite")
+    legacy = await parkable.store.create(NewTicket("work", {}, style="managed"))
 
     @parkable.tool()
     async def work() -> dict:
@@ -188,7 +191,7 @@ async def test_events_webhook_reads_as_verified_subscriber(tmp_path):
     extension = EventsExtension(webhooks=WebhookDelivery(
         sender=False, allow_private_addresses=True, ssl_context=trust,
     ))
-    parkable = Parkable(mcp, tmp_path / "events.sqlite", events=extension, ticket_principal=_owner)
+    parkable = Parkable(mcp, store_path=tmp_path / "events.sqlite", events=extension, ticket_principal=_owner)
     release = asyncio.Event()
     secret = new_webhook_secret()
     received = []
@@ -220,7 +223,7 @@ async def test_events_webhook_reads_as_verified_subscriber(tmp_path):
         assert sub.cursor == "0" and [body.get("type") for body in received] == ["verification"]
         release.set()
         async with asyncio.timeout(2):
-            while parkable.store.get(args["ticket_id"]).status == "pending":
+            while (await parkable.store.get(args["ticket_id"])).status == "pending":
                 await asyncio.sleep(0.01)
         await extension.deliver_webhooks()
         assert len(received) == 2

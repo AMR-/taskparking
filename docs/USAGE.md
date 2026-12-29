@@ -538,115 +538,147 @@ taskparking list --tenant T --user U    hosted admin view
 To make a server parkable you implement a small wire format, the
 [TaskParking ticket convention](SERVER_CONVENTION.md): a start tool that
 returns a ticket, a check tool that reports `pending` / `done` / `failed`.
-You can implement it directly on whatever storage your server already has
-(often a day's work), and verify it with `taskparking check-server`.
+You can implement it directly or use `taskparking-server`. Verify either
+implementation with `taskparking check-server`.
 
-`taskparking-server` is one implementation of the convention, convenient
-when the slow work runs **inside your server process** (it adds durable
-SQLite tickets, crash recovery and MCP Tasks). From one decorator:
+### Managed work: `@parkable.tool()`
+
+Use this when the slow coroutine runs inside your server. `Parkable` adds
+durable tickets, worker leases, and optional native MCP Tasks:
 
 ```python
 from fastmcp import FastMCP
-from taskparking_server import Parkable, require_noninteractive
+from taskparking_server import Parkable
 
-mcp = FastMCP("ExpertDesk")
-parkable = Parkable(mcp, store_path="~/.expert-desk/tickets.sqlite")
+mcp = FastMCP("Reports")
+parkable = Parkable(mcp, store_path="~/.reports/tickets.sqlite")
 
 @parkable.tool(poll_interval_s=30)
-async def ask_expert(question: str, team: str | None = None) -> dict:
-    """Route `question` to the right coworker and return their answer."""
-    require_noninteractive("Slack login")   # only matters if login is needed
-    ...
-    return {"answer": text, "answered_by": email}
+async def summarize_report(report_id: str) -> dict:
+    """Build a report summary and return it."""
+    return await build_summary(report_id)  # your slow operation
 
 if __name__ == "__main__":
     mcp.run()
 ```
 
-That registers:
+The direct `summarize_report` tool supports native Tasks by default.
+`start_summarize_report` returns a ticket immediately; clients check its
+status and result with `check_ticket(ticket_id)` or request cancellation
+with `cancel_ticket(ticket_id)`. Docket's native Tasks and tickets are
+separate executions with different IDs. They don't share status, results,
+or cancellation.
 
-| tool | for | returns |
-|---|---|---|
-| `ask_expert` | hosts that speak MCP Tasks (Claude Code CLI) | the result, as an MCP task |
-| `start_ask_expert` | TaskParking's ticket path, and hosts with neither | `{"ticket_id", "status": "pending", "check_tool": "check_ticket", "poll_interval_s", "hint"}` |
-| `check_ticket(ticket_id)` | polling | `{"status": "pending" \| "done" \| "failed", "result"?, "error"?}` |
-| `cancel_ticket(ticket_id)` | cancelling | `{"cancelled": bool}` |
+The managed worker refreshes its lease every `heartbeat_s` (default 10).
+Another process can claim a pending ticket if the same-host worker's PID
+is gone, or an owner that can't be checked by PID has not refreshed its
+heartbeat within `stale_after_s` (default 60). The store atomically compares
+the observed lease and heartbeat before takeover.
 
-`check_ticket` and `cancel_ticket` are shared by every `@parkable.tool`
-on the server.
+Supply `async def recover(ticket, parkable)` to reattach orphaned work.
+While the recovery lease is active, use
+`await parkable.finish(ticket.id, result=...)` or
+`await parkable.fail(ticket.id, error=...)`, or hand off one unstarted
+coroutine via `parkable.run_in_background(ticket, coro)` before returning.
+The background run heartbeats and completes the ticket. Without a recovery
+hook, orphaned tickets fail unless you opt into `rerun_on_restart=True`
+and the stored input snapshot is replayable against the current tool
+signature. Use reattachment or idempotent work: a lease fences the local
+result, not a side effect from an unreachable worker.
 
-### `Parkable(mcp, store_path=None, tasks=True, recover=None, rerun_on_restart=False, heartbeat_s=10, stale_after_s=60, events=True, callbacks=CallbackPolicy())`
+### External work: `@parkable.external()`
 
-- `store_path`: SQLite file for tickets. Default
-  `~/.<server-name>/tickets.sqlite`; `":memory:"` for tests only.
-- `tasks`: also register the Tasks-extension tool. Needs `fastmcp-tasks`;
-  without it you get plain tools and a log warning.
-- `recover`: `async def recover(ticket, parkable)`, called when
-  `check_ticket` finds an **orphaned** ticket (see below) and this process
-  has claimed it. Reattach to wherever the work lives (e.g. re-check the
-  Slack thread). Either call
-  `parkable.store.finish(ticket.id, status="done", result=…)` directly, or
-  hand a coroutine to `parkable.run_in_background(ticket, coro)`, which
-  heartbeats while it runs and finishes the ticket with its return value.
-- `rerun_on_restart`: if there's no `recover`, re-run the original
-  function for orphaned tickets. Default off: they're marked failed with
-  an explanation.
-- `heartbeat_s` / `stale_after_s`: see ownership below.
-- `events`: publish the `ticket.finished` event type (MCP Events, needs
-  `fastmcp-events`). `True` adds a default `EventsExtension` (poll and
-  push); pass your own `EventsExtension(webhooks=WebhookDelivery(...))` to
-  offer webhook delivery too (it needs sign-in on the server); `False`
-  for none.
-- `callbacks`: start tools take `callback_url` / `callback_secret` and POST
-  the `ticket.finished` event there when the ticket finishes (see below).
-  The default `CallbackPolicy()` allows only https and public addresses;
-  `LOCAL_DEV` allows `http://127.0.0.1` for local testing. `None` turns the
-  arguments off.
+Use this when a queue or another service owns execution. The async start
+handler takes an injected keyword-only `ticket: NewTicketContext`; clients
+don't pass it.
 
-### Ticket ownership: why two instances don't fight
+```python
+from taskparking_server import NewTicketContext
 
-At least two processes serve the same ticket store: the instance your
-agent launched, and the instance TaskParking's daemon launched to poll.
-So each ticket records an **owner** (`host:pid:nonce`), and the owner
-refreshes `heartbeat_at` every `heartbeat_s` while it works.
+@parkable.external(start_name="start_export")
+async def export(dataset: str, *, ticket: NewTicketContext) -> None:
+    created = await ticket.create()
+    await enqueue_export(dataset, ticket_id=created.id)  # your queue adapter
 
-A process treats a pending ticket as **orphaned**, and may claim it, only
-if it isn't the owner and either:
+# Later, using a Parkable backed by the same ticket store:
+async def export_ready(ticket_id: str, download_url: str) -> None:
+    await parkable.finish(ticket_id, result={"download_url": download_url})
+```
 
-- the owner is on the same host and its PID no longer exists, or
-- the owner's heartbeat is older than `stale_after_s` (covers other hosts).
+Keep the start handler quick. If it returns successfully without calling
+`create()`, `Parkable` creates the ticket then. If the external worker can
+finish before that, call `await ticket.create()` before submitting work.
+To create the ticket and enqueue work in one backend transaction, use
+`await ticket.create(custom_creator)`. The async creator accepts
+`(record: NewTicket, *, max_pending: int | None)` and returns the persisted
+`Ticket`; insert the supplied record and honor the admission limit in that
+transaction.
 
-Claiming is compare-and-swap on the owner column, so only one survivor
-wins. A ticket that a live process is still working on is never touched.
+External tools are offered as tickets, Events, and callbacks, not native
+Tasks. They don't use leases or automatic recovery. The external system
+must eventually settle the ticket; on failure call
+`await parkable.fail(ticket_id, error=...)`. `finish` and `fail` return
+the stored `Ticket`; if it is already terminal, the existing outcome wins.
+Use an idempotent async `on_cancel(record: Ticket)` to stop the backend job;
+return `False` if cancellation hasn't been confirmed. An optional `extra(record)`
+can add response fields. The terminal values are saved with the outcome
+and appear in checks, Events, and callbacks. Register that hook on the
+`Parkable` instance that completes the ticket. Extras can't replace
+`status`, `ticket_id`, `tool`, `result`, `error`, or `continuation`.
 
-### The compatibility rules
+The [Approval Desk example](../examples/approval_desk/README.md) runs
+both styles on one server with an application-owned SQLite store. It
+commits the approval and ticket together, then resolves the ticket from
+a separate command.
 
-1. **A ticket must be resolvable by a fresh process.** TaskParking's
-   daemon runs its own instance of your server, so `check_ticket` must
-   find tickets another process created, and must not break tickets a live
-   process still owns. The SQLite store with ownership does this; if you
-   replace it, keep both properties. If your work can outlive the process
-   that started it (it lives in Slack, a queue, a remote job), give
-   `Parkable` a `recover` hook so an orphaned ticket can still finish.
-2. **Honor `TASKPARKING_WATCHER=1`.** When it's set, the caller is the
-   daemon and no human is watching. Call `require_noninteractive("what")`
-   before anything that would open a browser or prompt. It raises
-   `NonInteractiveError`, and the park goes to `blocked_auth` instead of
-   hanging.
-3. **Return the ticket convention** from your check tool if you write your
-   own: `{"status": "pending" | "done" | "failed", "result": …}`.
+### Storage and registration options
+
+- `store_path=...` uses `SQLiteTicketStore` (default path:
+  `~/.<server-name>/tickets.sqlite`). Alternatively, pass an async
+  `store=...` implementing `TicketStore`, or `LeasedTicketStore` for
+  managed tools. The core contract covers ticket creation and lookup,
+  terminal outcomes, cancellation requests, finish cursors, and the callback
+  outbox. The lease contract adds orphan discovery, guarded claims,
+  heartbeat, and release. See [the store contract](../packages/taskparking-server/src/taskparking_server/store.py).
+  `MemoryTicketStore` and SQLite `":memory:"` are for tests: production
+  tickets must be resolvable after restart and from a fresh process.
+- `check_name` and `cancel_name` rename the tools shared by both styles.
+  They default to `check_ticket` and `cancel_ticket`.
+- `tasks=True` enables native Tasks for managed tools. Pass an unregistered
+  `TasksExtension` to configure it, or `False` for inline direct tools.
+  An external-only server can set `tasks=False` to skip installing Tasks.
+- `events=True` adds poll and push for `ticket.finished`. Pass an
+  unregistered `EventsExtension(webhooks=WebhookDelivery(...))` to add
+  webhook delivery (which needs sign-in), or `False` to disable Events.
+- `max_pending_tickets` limits pending tickets in the store, not direct
+  tool calls. For shared servers, configure FastMCP authentication and
+  `ticket_principal` as described in [ticket ownership and visibility](SERVER_CONVENTION.md#ticket-ownership-and-visibility).
+
+When `TASKPARKING_WATCHER=1`, no human is watching. Call
+`require_noninteractive("what")` before trying to open a browser or prompt
+so missing credentials fail rather than hanging the server.
 
 ### Push instead of poll
 
-Every `start_<name>` tool takes optional `callback_url` and
-`callback_secret`. When the ticket finishes (by its run, a cancel, a
-recover hook, or a takeover), `Parkable` POSTs the `ticket.finished` event
-there, signed with the secret, with the retry and address rules of
-[convention level 3](SERVER_CONVENTION.md#level-3-push-completion). Tell
-agents (in your tool description) to park with `{"kind": "webhook"}` and
-pass the reply's `callback` values. If your tool already has parameters
-with those names, `Parkable` leaves them alone and you send the callback
-yourself with `send_ticket_callback` (see `examples/delay_server/server.py`).
+Start tools take optional `callback_url` and `callback_secret`. Tell agents
+to park with `{"kind": "webhook"}` and pass the park reply's `callback`
+values to the start tool. The default `CallbackPolicy` allows only HTTPS
+and public addresses; `LOCAL_DEV` allows HTTP on loopback for local testing.
+Set `callbacks=None` to disable managed delivery. If your tool already
+defines the callback parameters, `Parkable` leaves those arguments to
+your code.
+
+For callbacks handled by `Parkable`, `store.finish` saves the terminal
+ticket and pending delivery together in a transactional outbox. The
+lifespan worker sends the signed `ticket.finished` event and resumes
+pending deliveries after a restart when the store is durable. A worker can also call
+`await parkable.deliver_pending(limit=...)` explicitly. Set
+`auto_deliver=False` if another process is responsible for draining the
+outbox. Attempts reuse the same `webhook-id`: the receiver can see
+duplicates, or receive nothing if the bounded retry policy is exhausted.
+If your application calls `store.finish` directly, the same outbox worker
+will pick up the committed delivery. Delivery never changes the check-tool outcome. See
+[convention level 3](SERVER_CONVENTION.md#level-3-push-completion).
 
 A server with its own storage can use the same pieces without `Parkable`:
 
@@ -658,17 +690,23 @@ await send_ticket_callback(url, secret, check_response, finished_at, CallbackPol
 
 # the ticket.finished event type, read from your database:
 class MyFinished:                      # implements taskparking_server.FinishedTickets
-    def finished_head(self) -> str: ...                         # current position
-    def finished_after(self, ticket_id, cursor, limit): ...     # [FinishedTicket(seq, check_response, finished_at)]
+    async def finished_head(self) -> str: ...                     # current position
+    async def finished_after(self, ticket_id, cursor, limit): ... # sequence of FinishedTicket records
+
 add_ticket_events(events_extension, MyFinished())
 ```
 
+For authenticated use, pass `scoped=True` and `lookup=` with an async
+owner-scoped ticket lookup. Poll and push use the caller's identity;
+Events webhook delivery restores the subscriber's verified claims, not
+their bearer token (the bearer is empty).
+
 ### Continuation (convention v1.1)
 
-Every `start_<name>` tool that `Parkable` registers accepts an optional
-`continuation` (≤ 16 KB of text) and `check_ticket` returns it verbatim.
-It's for callers without TaskParking, which have nowhere else to keep
-their place. See [SERVER_CONVENTION.md](SERVER_CONVENTION.md#continuation-v11-optional).
+Generated start tools accept optional `continuation` (up to 16 KiB of
+text), unless the tool already defines that argument. Checks return it
+verbatim. It's for callers without TaskParking, which have nowhere else
+to keep their place. See [the convention](SERVER_CONVENTION.md#continuation-v11-optional).
 
 <a id="11-current-limits"></a>
 <a id="11-operational-notes"></a>
@@ -690,6 +728,6 @@ their place. See [SERVER_CONVENTION.md](SERVER_CONVENTION.md#continuation-v11-op
   delivers wakes and toasts. If only the laptop can reach the upstream, use
   a local daemon or arrange for the upstream to send a webhook.
 - **Events and callbacks.** Use webhooks for event types that don't support
-  replay, since polling can miss deliveries. A `Parkable` callback pending
-  during a server restart isn't retried after restart. The ticket check tool
-  remains the source of truth.
+  replay, since polling can miss deliveries. `Parkable` can retry queued
+  callbacks across restarts with a durable store and within the retry policy.
+  The ticket check tool remains the source of truth.

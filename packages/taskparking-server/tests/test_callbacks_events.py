@@ -17,9 +17,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from taskparking_server import LOCAL_DEV, CallbackPolicy, CallbackRejected, TicketStore, read_ticket_finished
+from taskparking_server import LOCAL_DEV, CallbackPolicy, CallbackRejected, read_ticket_finished
 from taskparking_server import callbacks
 from taskparking_server.callbacks import check_callback, send_ticket_callback, ticket_finished_event
+from taskparking_server.store import NewTicket
+from taskparking_server.tickets import SQLiteTicketStore
 
 
 def _secret() -> str:
@@ -29,24 +31,24 @@ def _secret() -> str:
 # -- finish order and the reader --------------------------------------------------------
 
 
-def test_finish_order_and_reader():
-    s = TicketStore(":memory:")
-    a, b = s.create("w", {}), s.create("w", {})
-    assert s.finished_head() == "0"
-    events, cur = read_ticket_finished(s, b.id, None)
+async def test_finish_order_and_reader():
+    s = SQLiteTicketStore(":memory:")
+    a, b = await s.create(NewTicket("w", {})), await s.create(NewTicket("w", {}))
+    assert await s.finished_head() == "0"
+    events, cur = await read_ticket_finished(s, b.id, None)
     assert events == [] and cur == "0"  # "from now"
-    s.finish(a.id, "done", result=1)
-    s.finish(b.id, "failed", error="boom")
-    assert s.get(a.id).finished_seq == 1 and s.get(b.id).finished_seq == 2
-    events, cur = read_ticket_finished(s, b.id, "0")
+    finished_a = await s.finish(a.id, "done", result=1)
+    finished_b = await s.finish(b.id, "failed", error="boom")
+    assert finished_a.finished_seq == 1 and finished_b.finished_seq == 2
+    events, cur = await read_ticket_finished(s, b.id, "0")
     assert cur == "2" and len(events) == 1
     assert events[0]["event_id"] == b.id and events[0]["data"] == {"status": "failed", "ticket_id": b.id,
                                                                     "tool": "w", "error": "boom"}
-    assert read_ticket_finished(s, b.id, "2") == ([], "2")
-    assert read_ticket_finished(s, a.id, "1") == ([], "1")  # a finished at 1, not after it
-    assert s.finish(a.id, "done") is False and s.get(a.id).finished_seq == 1  # finishes once
+    assert await read_ticket_finished(s, b.id, "2") == ([], "2")
+    assert await read_ticket_finished(s, a.id, "1") == ([], "1")  # a finished at 1, not after it
+    assert await s.finish(a.id, "done", result=2) == finished_a  # finishes once
     with pytest.raises(ValueError):
-        s.finished_after(a.id, "not-a-cursor", 1)
+        await s.finished_after(a.id, "not-a-cursor", 1)
 
 
 def test_scoped_events_requires_visibility_lookup():
@@ -55,25 +57,29 @@ def test_scoped_events_requires_visibility_lookup():
     from taskparking_server import add_ticket_events
 
     with pytest.raises(ValueError, match="visibility lookup"):
-        add_ticket_events(EventsExtension(), TicketStore(), scoped=True)
+        add_ticket_events(EventsExtension(), SQLiteTicketStore(), scoped=True)
 
 
-def test_on_finish_hook_and_store_migration(tmp_path):
+async def test_store_migrates_legacy_schema(tmp_path):
     import sqlite3
 
     path = tmp_path / "old.sqlite"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE tickets (id TEXT PRIMARY KEY, tool TEXT NOT NULL, args TEXT NOT NULL, "
                  "status TEXT NOT NULL, result TEXT, error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+    conn.execute("INSERT INTO tickets (id, tool, args, status, result, created_at, updated_at) "
+                 """VALUES ('T-old', 'w', '{"legacy": true}', 'done', '{"x": 1}', 1, 2)""")
     conn.commit()
     conn.close()
-    s = TicketStore(path)  # older store gains the new columns
-    seen = []
-    s.on_finish = seen.append
-    t = s.create("w", {}, callback_url="https://example.com/cb", callback_secret=_secret())
-    assert s.get(t.id).callback_url == "https://example.com/cb"
-    s.finish(t.id, "done", result={"x": 1})
-    assert seen == [t.id]
+    s = SQLiteTicketStore(path)  # older store gains the new columns and outbox
+    old = await s.get("T-old")
+    assert old.style == "managed" and old.args == {"legacy": True}
+    assert old.status == "done" and old.result == {"x": 1}
+    t = await s.create(NewTicket("w", {}, callback_url="https://example.com/cb", callback_secret=_secret()))
+    assert (await s.get(t.id)).callback_url == "https://example.com/cb"
+    finished = await s.finish(t.id, "done", result={"x": 2})
+    [delivery] = await s.claim_deliveries(now=finished.updated_at, lease_s=1, limit=1)
+    assert delivery.ticket == finished
 
 
 # -- callback checks ---------------------------------------------------------------------
@@ -244,7 +250,9 @@ async def test_parkable_sends_callback_on_finish(tmp_path):
     stub = _Stub([200])
     try:
         mcp = FastMCP("cb")
-        pk = Parkable(mcp, store_path=tmp_path / "t.sqlite", tasks=False, events=False, callbacks=FAST)
+        pk = Parkable(
+            mcp, store_path=tmp_path / "t.sqlite", tasks=False, events=False, callbacks=FAST, auto_deliver=False,
+        )
 
         @pk.tool(poll_interval_s=0.01)
         async def work(n: int) -> dict:
@@ -255,12 +263,11 @@ async def test_parkable_sends_callback_on_finish(tmp_path):
         async with Client(mcp) as c:
             res = await c.call_tool("start_work", {"n": 3, "callback_url": stub.url, "callback_secret": secret})
             tid = (res.data or res.structured_content)["ticket_id"]
-            for _ in range(50):
-                await asyncio.sleep(0.02)
-                await pk.drain_callbacks(timeout=1)
-                if stub.got:
-                    break
-        headers, body = stub.got[0]
+            async with asyncio.timeout(3):
+                while (await pk.store.get(tid)).status == "pending":
+                    await asyncio.sleep(0.01)
+                assert await pk.deliver_pending(limit=1) == 1
+        [(headers, body)] = stub.got
         assert _verify(secret, headers, body)
         assert json.loads(body)["data"] == {"status": "done", "ticket_id": tid, "tool": "work", "result": {"n": 3}}
     finally:
@@ -275,21 +282,56 @@ async def test_lifespan_tracks_worker_finish_and_clears_callback_credentials(tmp
     stub = _Stub([200])
     try:
         mcp = FastMCP("worker-callback")
-        pk = Parkable(mcp, tmp_path / "tc.sqlite", callbacks=FAST, tasks=False, events=False)
+        pk = Parkable(mcp, store_path=tmp_path / "tc.sqlite", callbacks=FAST, tasks=False, events=False)
         secret = _secret()
-        ticket = pk.store.create("work", {}, callback_url=stub.url, callback_secret=secret)
+        ticket = await pk.store.create(NewTicket("work", {}, callback_url=stub.url, callback_secret=secret))
         assert stub.url not in repr(ticket) and secret not in repr(ticket)
         async with Client(mcp):
-            assert await asyncio.to_thread(pk.store.finish, ticket.id, "failed", error="work failed")
-            await pk.drain_callbacks(timeout=2)
+            finished = await pk.store.finish(ticket.id, "failed", error="work failed")
+            assert finished.status == "failed"
+            async with asyncio.timeout(5):
+                while (stored := await pk.store.get(ticket.id)).callback_url is not None:
+                    await asyncio.sleep(0.01)
         assert len(stub.got) == 1
         headers, body = stub.got[0]
         assert _verify(secret, headers, body)
         assert json.loads(body)["data"] == {
             "status": "failed", "error": "work failed", "ticket_id": ticket.id, "tool": "work",
         }
-        stored = pk.store.get(ticket.id)
         assert stored.callback_url is None and stored.callback_secret is None
+    finally:
+        stub.close()
+
+
+async def test_callback_retry_survives_store_reopen(tmp_path):
+    from fastmcp import FastMCP
+
+    from taskparking_server import Parkable
+
+    stub = _Stub([503, 200])
+    try:
+        path = tmp_path / "retry.sqlite"
+        secret = _secret()
+        store = SQLiteTicketStore(path)
+        pk = Parkable(FastMCP("retry-first"), store=store, callbacks=FAST, tasks=False, events=False)
+        ticket = await store.create(NewTicket("work", {}, callback_url=stub.url, callback_secret=secret))
+        finished = await store.finish(ticket.id, "done", result={"n": 3})
+
+        assert await pk.deliver_pending(limit=1) == 1
+        assert len(stub.got) == 1
+        assert (await store.get(ticket.id)).callback_secret == secret
+        assert await store.claim_deliveries(now=finished.updated_at, lease_s=1, limit=1) == []
+        await store.close()
+
+        pk = Parkable(FastMCP("retry-second"), store_path=path, callbacks=FAST, tasks=False, events=False)
+        async with asyncio.timeout(3):
+            while (stored := await pk.store.get(ticket.id)).callback_url is not None:
+                await pk.deliver_pending(limit=1)
+                await asyncio.sleep(0.01)
+        (h1, b1), (h2, b2) = stub.got
+        assert h1["webhook-id"] == h2["webhook-id"] and b1 == b2
+        assert _verify(secret, h1, b1) and _verify(secret, h2, b2)
+        assert stored.callback_secret is None
     finally:
         stub.close()
 

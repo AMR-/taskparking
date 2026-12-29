@@ -24,8 +24,9 @@ POST with the same data as `check_ticket`, in the MCP Events webhook format
 Hand it the `callback` values from a TaskParking webhook park
 (`callback_url` and `callback_secret`) and the park completes without
 anyone polling if delivery succeeds; the POST is signed with that secret
-(Standard Webhooks). Delivery is best effort; the ticket result does not
-include a delivery receipt and is unchanged if a callback is missed.
+(Standard Webhooks). The callback is queued with the terminal ticket and
+retried within the delivery policy. A callback can repeat with the same
+`webhook-id`; the ticket result is unchanged if delivery fails.
 The default `DELAY_CALLBACKS=strict` permits only HTTPS callbacks to
 public addresses. For a trusted local server and a loopback receiver,
 explicitly set `DELAY_CALLBACKS=local`.
@@ -78,13 +79,11 @@ Environment variables: `MAX_DELAY_S` (default 86400), `MAX_PENDING`
 
 ### Restarts
 
-Tickets live in SQLite on the mounted disk. If the server restarts
-mid-delay, the next `check_ticket` can reclaim the ticket and the recovery
-hook uses its original due time. For a callback still pending during restart,
-use the check tool to confirm the outcome. When upgrading an existing deployment,
-stop all old demo workers before starting the new version. On startup it moves
-pending legacy callbacks to the helper's delivery fields and removes the old
-callback arguments from ticket rows.
+Tickets and the callback outbox live in SQLite on the mounted disk. If the
+server restarts mid-delay, a subsequent `check_ticket` can reclaim an
+orphaned ticket and the recovery hook uses its original due time. The
+server resumes queued callbacks within the retry policy; use `check_ticket`
+to confirm the result if a callback is missed.
 
 ### Resource limits
 

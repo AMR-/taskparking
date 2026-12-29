@@ -290,9 +290,10 @@ def _headers(secret: str | None, message_id: str, body: bytes, subscription_id: 
 
 async def send_ticket_callback(url: str, secret: str | None, check_response: dict[str, Any], finished_at: float,
                                policy: CallbackPolicy = STRICT, *,
+                               webhook_id: str | None = None,
                                _attempts: threading.BoundedSemaphore | None = None) -> dict[str, Any]:
     """POST the ticket.finished event, retrying as the module docstring says.
-    Returns {"delivered": bool, "status": int|None, "attempts": n, "error"?} for expected delivery failures."""
+    Outbox workers can pass a stable webhook_id to reuse across invocations."""
     try:
         parts = _callback_parts(url, secret, policy)
     except CallbackRejected as e:
@@ -304,7 +305,7 @@ async def send_ticket_callback(url: str, secret: str | None, check_response: dic
     if len(body) > MAX_BODY:
         return {"delivered": False, "status": None, "attempts": 0,
                 "error": f"event is larger than {MAX_BODY} bytes; the caller should use check_ticket"}
-    message_id = "msg_" + secrets.token_hex(16)  # reused across retries so the receiver can drop repeats
+    message_id = webhook_id if webhook_id is not None else "msg_" + secrets.token_hex(16)
     subscription_id = "ticket:" + str(check_response.get("ticket_id", ""))
     status: int | None = None
     error = ""
@@ -316,8 +317,11 @@ async def send_ticket_callback(url: str, secret: str | None, check_response: dic
         try:
             status = await _post_async(parts, body, _headers(secret, message_id, body, subscription_id),
                                        policy, _attempts or _DEFAULT_ATTEMPTS)
-        except (CallbackRejected, _CallbackBusy) as e:
+        except CallbackRejected as e:
             return {"delivered": False, "status": None, "attempts": attempts, "error": str(e)}
+        except _CallbackBusy:
+            return {"delivered": False, "status": None, "attempts": attempts, "retryable": True,
+                    "error": "callback delivery is at capacity"}
         except (OSError, http.client.HTTPException) as e:
             status, error = None, f"callback connection failed ({type(e).__name__})"
             continue
@@ -328,7 +332,8 @@ async def send_ticket_callback(url: str, secret: str | None, check_response: dic
                     "error": f"receiver answered {status}; not retried"}
         error = f"receiver answered {status}"
     log.warning("callback to %s gave up after %d attempts: %s", parts.hostname, attempts, error)
-    return {"delivered": False, "status": status, "attempts": attempts, "error": error}
+    return {"delivered": False, "status": status, "attempts": attempts, "error": error,
+            "retryable": bool(attempts)}
 
 
 async def _post_async(parts: SplitResult, body: bytes, headers: dict[str, str],

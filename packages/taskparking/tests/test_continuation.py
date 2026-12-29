@@ -10,7 +10,8 @@ import pytest
 
 from taskparking.conformance import FAIL, PASS, run_checks
 from taskparking_server import Parkable, current_ticket
-from taskparking_server.tickets import CONTINUATION_MAX, TicketStore
+from taskparking_server.store import CONTINUATION_MAX, NewTicket
+from taskparking_server.tickets import SQLiteTicketStore
 
 from test_conformance import FakeServer, _nosleep
 
@@ -54,13 +55,16 @@ async def test_checker_continuation_pass_and_fail():
     assert not [c for c in r.checks if c.level == 0] and r.passed
 
 
-def test_ticket_store_continuation(tmp_path):
-    s = TicketStore(tmp_path / "t.sqlite")
-    t = s.create("job", {"a": 1}, owner="me", continuation='{"resume": "step 3"}')
-    assert s.get(t.id).continuation == '{"resume": "step 3"}'
-    assert s.get(s.create("job", {}).id).continuation is None
+async def test_ticket_store_continuation(tmp_path):
+    s = SQLiteTicketStore(tmp_path / "t.sqlite")
+    t = await s.create(NewTicket(
+        "job", {"a": 1}, style="managed", lease_owner="me", continuation='{"resume": "step 3"}',
+    ))
+    assert (await s.get(t.id)).continuation == '{"resume": "step 3"}'
+    plain = await s.create(NewTicket("job", {}))
+    assert (await s.get(plain.id)).continuation is None
     with pytest.raises(ValueError, match="larger than"):
-        s.create("job", {}, continuation="x" * (CONTINUATION_MAX + 1))
+        await s.create(NewTicket("job", {}, continuation="x" * (CONTINUATION_MAX + 1)))
 
 
 class FakeMCP:
@@ -80,7 +84,7 @@ class FakeMCP:
 
 async def test_parkable_start_accepts_and_check_returns_continuation():
     mcp = FakeMCP()
-    pk = Parkable(mcp, store_path=":memory:", tasks=False)
+    pk = Parkable(mcp, store_path=":memory:", tasks=False, events=False, auto_deliver=False)
     seen = {}
 
     @pk.tool()
@@ -99,13 +103,13 @@ async def test_parkable_start_accepts_and_check_returns_continuation():
     out = await start(x=1, continuation="resume me")
     assert out["continuation"] == "resume me"
     for _ in range(50):
-        if pk.store.get(out["ticket_id"]).status != "pending":
+        if (await pk.store.get(out["ticket_id"])).status != "pending":
             break
         await asyncio.sleep(0.01)
     chk = await mcp.tools["check_ticket"](out["ticket_id"])
     assert chk["status"] == "done" and chk["result"] == {"x": 1} and chk["continuation"] == "resume me"
     assert seen["ticket"] == (out["ticket_id"], "resume me")
-    assert pk.store.get(out["ticket_id"]).args == {"x": 1, "y": "a"}  # continuation isn't a tool argument
+    assert (await pk.store.get(out["ticket_id"])).args == {"x": 1, "y": "a"}  # continuation isn't a tool argument
     plain = await start(x=2)
     await asyncio.sleep(0.05)
     assert "continuation" not in await mcp.tools["check_ticket"](plain["ticket_id"])
@@ -114,7 +118,7 @@ async def test_parkable_start_accepts_and_check_returns_continuation():
 
 async def test_parkable_tool_that_uses_the_name_itself():
     mcp = FakeMCP()
-    pk = Parkable(mcp, store_path=":memory:", tasks=False)
+    pk = Parkable(mcp, store_path=":memory:", tasks=False, events=False, auto_deliver=False)
 
     @pk.tool()
     async def job(continuation: str = "") -> str:
@@ -122,5 +126,5 @@ async def test_parkable_tool_that_uses_the_name_itself():
 
     out = await mcp.tools["start_job"](continuation="mine")
     await asyncio.sleep(0.05)
-    t = pk.store.get(out["ticket_id"])
+    t = await pk.store.get(out["ticket_id"])
     assert t.args == {"continuation": "mine"} and t.continuation is None

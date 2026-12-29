@@ -8,10 +8,10 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     # FastMCP distributions share an exact-version fastmcp-slim dependency.
-    # Stay on 4.2; the experimental Events webhooks require at least 4.2.7.
+    # Stay on 4.2; Events webhook ticket visibility needs restored subscriber claims.
     "fastmcp>=4.2.7,<4.3",
     "fastmcp-tasks>=4.2.7,<4.3",
-    "fastmcp-events>=4.2.7,<4.3",
+    "fastmcp-events>=4.2.9,<4.3",
     "mcp>=2.3,<3",
     "mcp-types>=2.3,<3",
     "pydantic>=2.12,<3",
@@ -21,7 +21,7 @@ dependencies = [
     "starlette>=0.40",
     "uvicorn>=0.30",
     "cryptography>=43",
-    "taskparking-server>=0.2,<0.3",
+    "taskparking-server>=0.3,<0.4",
 ]
 
 [project.urls]
