@@ -14,11 +14,11 @@ how it was registered (arguments to the start tool, over the caller's own signed
 connection) and in being one-shot.
 
 Delivery rules follow the Events webhook profile: `https` only and globally routable
-addresses only (both relaxable for local development), the address checked when
-sending and connected to directly, no redirects, retries with backoff on network
-errors, 408/425/429 and 5xx for up to about 15 minutes, never on other 4xx (410 and
-413 included). The same `webhook-id` on every retry; a fresh timestamp and signature
-each time.
+addresses only (both relaxable for local development, or for an exact origin listed
+in `CallbackPolicy.allowed_origins`), the address checked when sending and connected
+to directly, no redirects, retries with backoff on network errors, 408/425/429 and
+5xx for up to about 15 minutes, never on other 4xx (410 and 413 included). The same
+`webhook-id` on every retry; a fresh timestamp and signature each time.
 
 Stdlib only. Any server can use `send_ticket_callback` with its own storage.
 """
@@ -63,14 +63,36 @@ class _CallbackBusy(RuntimeError):
     pass
 
 
+def callback_origin(url: str) -> str:
+    """Canonical scheme://host:port for an absolute HTTP(S) origin."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise ValueError("callback origin must be an absolute HTTP(S) origin")
+    if parts.path not in ("", "/") or parts.query or parts.fragment or parts.port == 0:
+        raise ValueError("callback origin must not include a path, query, or fragment")
+    host = parts.hostname.rstrip(".").lower()
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    rendered = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{rendered}:{port}"
+
+
+def _request_origin(parts: SplitResult) -> str:
+    host = (parts.hostname or "").rstrip(".").lower()
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    rendered = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{rendered}:{port}"
+
+
 @dataclass(frozen=True)
 class CallbackPolicy:
     """allow_http / allow_private: for local development only (a TaskParking receiver on
     http://127.0.0.1). A hosted server keeps both off, so a caller can't point it at the
-    server's own network."""
+    server's own network. allowed_origins lists exact origins that may use HTTP or a
+    private address; every other destination keeps the default checks."""
 
     allow_http: bool = False
     allow_private: bool = False
+    allowed_origins: tuple[str, ...] = ()
     timeout_s: float = 10.0
     retry_delays: tuple[float, ...] = RETRY_DELAYS
     max_in_flight: int = 16
@@ -80,6 +102,13 @@ class CallbackPolicy:
             raise ValueError("callback timeout and max_in_flight must be positive")
         if any(not math.isfinite(delay) or delay < 0 for delay in self.retry_delays):
             raise ValueError("callback retry delays must be finite and nonnegative")
+        origins = tuple(callback_origin(origin) for origin in self.allowed_origins)
+        if len(set(origins)) != len(origins):
+            raise ValueError("callback allowed_origins must be unique")
+        object.__setattr__(self, "allowed_origins", origins)
+
+    def allows_origin(self, parts: SplitResult) -> bool:
+        return _request_origin(parts) in self.allowed_origins
 
 
 STRICT = CallbackPolicy()
@@ -136,7 +165,8 @@ def _callback_parts(url: str, secret: str | None, policy: CallbackPolicy) -> Spl
             raise ValueError
     except ValueError:
         raise CallbackRejected("callback_url must be an absolute HTTP(S) URL with a valid host and port") from None
-    if parts.scheme == "http" and not policy.allow_http:
+    allowed = policy.allows_origin(parts)
+    if parts.scheme == "http" and not policy.allow_http and not allowed:
         raise CallbackRejected("callback_url must use https")
     if parts.username is not None or parts.password is not None:
         raise CallbackRejected("callback_url must not contain credentials")
@@ -146,7 +176,7 @@ def _callback_parts(url: str, secret: str | None, policy: CallbackPolicy) -> Spl
         ipaddress.ip_address(parts.hostname)
     except ValueError:
         return parts  # a name: checked when sending, after it resolves
-    if not policy.allow_private and not _public_ip(parts.hostname):
+    if not policy.allow_private and not allowed and not _public_ip(parts.hostname):
         raise CallbackRejected("callback_url points at a private or local address")
     return parts
 
@@ -160,7 +190,8 @@ def _public_ip(addr: str) -> bool:
     )
 
 
-def _resolve(host: str, port: int, policy: CallbackPolicy, *, strict_dns: bool = False) -> str:
+def _resolve(host: str, port: int, policy: CallbackPolicy, *, strict_dns: bool = False,
+             allow_private: bool = False) -> str:
     """One address to connect to, refusing non-global ones (checked at send time, so DNS
     rebinding between start and finish doesn't help)."""
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -168,7 +199,7 @@ def _resolve(host: str, port: int, policy: CallbackPolicy, *, strict_dns: bool =
     if strict_dns and any(not _public_ip(addr) for addr in addresses):
         raise CallbackRejected("destination has a non-public DNS address")
     for addr in addresses:
-        if policy.allow_private or _public_ip(addr):
+        if policy.allow_private or allow_private or _public_ip(addr):
             return addr
     raise CallbackRejected(f"{host} resolves only to private or local addresses")
 
@@ -213,7 +244,8 @@ def _post_once(url: str | SplitResult, body: bytes, headers: dict[str, str], pol
     host = parts.hostname or ""
     https = parts.scheme == "https"
     port = parts.port or (443 if https else 80)
-    addr = _resolve(host, port, policy, strict_dns=public_hosts is not None)
+    addr = _resolve(host, port, policy, strict_dns=public_hosts is not None,
+                    allow_private=public_hosts is None and policy.allows_origin(parts))
 
     def remaining() -> float:
         if deadline is None:

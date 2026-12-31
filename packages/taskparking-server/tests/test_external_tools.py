@@ -101,6 +101,28 @@ async def test_external_creates_before_dispatch_and_exposes_only_its_start_tool(
         assert (await client.call_tool("abort_job", args)).data == {**args, "cancelled": False}
 
 
+async def test_start_reply_includes_result_or_error_when_already_terminal():
+    store = MemoryTicketStore()
+    mcp = FastMCP("instant")
+    pk = Parkable(mcp, store=store, tasks=False, events=False, auto_deliver=False)
+
+    @pk.external(start_name="finish_now")
+    async def finish_now(*, ticket: NewTicketContext) -> None:
+        created = await ticket.create()
+        await pk.finish(created.id, result={"ready": True})
+
+    @pk.external(start_name="fail_now")
+    async def fail_now(*, ticket: NewTicketContext) -> None:
+        created = await ticket.create()
+        await pk.fail(created.id, error="rejected immediately")
+
+    async with Client(mcp) as client:
+        done = (await client.call_tool("finish_now", {})).data
+        failed = (await client.call_tool("fail_now", {})).data
+        assert done["status"] == "done" and done["result"] == {"ready": True}
+        assert failed["status"] == "failed" and failed["error"] == "rejected immediately"
+
+
 async def test_default_create_waits_for_successful_handler_and_validates_conventions_first():
     store = MemoryTicketStore()
     mcp = FastMCP("external-validation")

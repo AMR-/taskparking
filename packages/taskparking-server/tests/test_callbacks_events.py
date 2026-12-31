@@ -97,6 +97,14 @@ def test_callback_checks():
     with pytest.raises(CallbackRejected):
         check_callback(None, _secret(), strict)
     check_callback("http://127.0.0.1:8787/webhook/abc", None, LOCAL_DEV)
+    allowed = CallbackPolicy(allowed_origins=("http://127.0.0.1:8787",))
+    check_callback("http://127.0.0.1:8787/webhook/abc", None, allowed)
+    for url in ("http://127.0.0.1:8788/webhook/abc", "http://localhost:8787/webhook/abc",
+                "https://127.0.0.1:8787/webhook/abc"):
+        with pytest.raises(CallbackRejected):
+            check_callback(url, None, allowed)
+    with pytest.raises(ValueError, match="origin"):
+        CallbackPolicy(allowed_origins=("http://127.0.0.1:8787/webhook",))
 
 
 def test_event_body():
@@ -226,6 +234,22 @@ async def test_callback_timeout_retains_capacity_slot_for_busy_dns(monkeypatch):
         if released:
             slots.release()
         assert released and not connected.is_set()
+
+
+async def test_allowed_origin_can_deliver_to_a_private_http_receiver():
+    stub = _Stub([200])
+    try:
+        origin = f"http://127.0.0.1:{stub.server.server_port}"
+        policy = CallbackPolicy(allowed_origins=(origin,), retry_delays=(0,))
+        out = await send_ticket_callback(stub.url, None, {"status": "done", "ticket_id": "T-allow"}, 1.0, policy)
+        assert out["delivered"] is True and len(stub.got) == 1
+        refused = await send_ticket_callback(
+            stub.url.replace(str(stub.server.server_port), str(stub.server.server_port + 1)),
+            None, {"status": "done", "ticket_id": "T-deny"}, 1.0, policy,
+        )
+        assert refused["delivered"] is False and refused["attempts"] == 0
+    finally:
+        stub.close()
 
 
 async def test_strict_policy_refuses_local_receiver():

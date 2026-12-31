@@ -201,7 +201,8 @@ class Parkable:
                            pass an unregistered instance (e.g. with webhooks). False skips Events.
         callbacks:         start tools accept callback_url / callback_secret and POST the ticket.finished
                            event there (https and public addresses only by default; LOCAL_DEV allows
-                           http://127.0.0.1 for local testing). None: no callback arguments.
+                           http://127.0.0.1 for local testing; allowed_origins exempts exact origins).
+                           None: no callback arguments.
         ticket_principal:  required for authenticated ticket use. Map a verified FastMCP AccessToken to
                            a stable, provider-namespaced owner key, or None to deny. Without it only
                            trusted unauthenticated local callers may use tickets.
@@ -449,6 +450,9 @@ class Parkable:
                 accepting = asyncio.create_task(accept())
                 try:
                     t = await asyncio.shield(accepting)
+                    current = await self.store.get(t.id)
+                    if current is not None:
+                        t = current
                 except asyncio.CancelledError:
                     # A pending DB transaction may still commit. For managed
                     # starts, close the row if the worker has not been dispatched.
@@ -457,6 +461,10 @@ class Parkable:
                     raise
                 out: dict[str, Any] = {"ticket_id": t.id, "status": t.status, "check_tool": self.check_name,
                                        "poll_interval_s": poll_interval_s}
+                if t.status == "done":
+                    out["result"] = t.result
+                elif t.error is not None:
+                    out["error"] = t.error
                 if continuation is not None:
                     out["continuation"] = t.continuation
                 if eta_s is not None:

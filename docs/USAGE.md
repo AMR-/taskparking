@@ -664,6 +664,9 @@ Start tools take optional `callback_url` and `callback_secret`. Tell agents
 to park with `{"kind": "webhook"}` and pass the park reply's `callback`
 values to the start tool. The default `CallbackPolicy` allows only HTTPS
 and public addresses; `LOCAL_DEV` allows HTTP on loopback for local testing.
+`allowed_origins` exempts exact origins (`scheme://host:port`) from those
+two checks, both when the start tool accepts the URL and when the callback
+is sent. Other destinations stay under the default rules.
 Set `callbacks=None` to disable managed delivery. If your tool already
 defines the callback parameters, `Parkable` leaves those arguments to
 your code.
