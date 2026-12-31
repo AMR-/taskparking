@@ -22,6 +22,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, Optional, Protocol
 
@@ -49,7 +50,7 @@ __all__ = ["Parkable", "Ticket", "TicketStore", "LeasedTicketStore", "SQLiteTick
            "NewTicket", "NewTicketContext", "CallbackTarget", "Delivery", "is_watcher", "require_noninteractive",
            "NonInteractiveError", "current_ticket", "CallbackPolicy", "CallbackRejected", "LOCAL_DEV", "STRICT",
            "send_ticket_callback", "FinishedTicket", "FinishedTickets", "add_ticket_events", "read_ticket_finished"]
-__version__ = "0.3.0"
+__version__ = version("taskparking-server")
 
 log = logging.getLogger("taskparking_server")
 

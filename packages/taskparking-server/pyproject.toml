@@ -1,6 +1,6 @@
 [project]
 name = "taskparking-server"
-version = "0.3.0"
+version = "0.3.4"
 description = "Make an MCP server TaskParking-compatible with durable tickets for managed and external work."
 readme = "README.md"
 license = "MIT"

@@ -1539,7 +1539,7 @@ wheels = [
 
 [[package]]
 name = "taskparking"
-version = "0.3.3"
+version = "0.3.4"
 source = { editable = "packages/taskparking" }
 dependencies = [
     { name = "cryptography" },
@@ -1579,7 +1579,7 @@ provides-extras = ["postgres"]
 
 [[package]]
 name = "taskparking-server"
-version = "0.3.0"
+version = "0.3.4"
 source = { editable = "packages/taskparking-server" }
 dependencies = [
     { name = "fastmcp" },
