@@ -593,7 +593,7 @@ handler takes an injected keyword-only `ticket: NewTicketContext`; clients
 don't pass it.
 
 ```python
-from taskparking_server import NewTicketContext
+from taskparking_server import CallbackTarget, NewTicketContext
 
 @parkable.external(start_name="start_export")
 async def export(dataset: str, *, ticket: NewTicketContext) -> None:
@@ -612,7 +612,12 @@ To create the ticket and enqueue work in one backend transaction, use
 `await ticket.create(custom_creator)`. The async creator accepts
 `(record: NewTicket, *, max_pending: int | None)` and returns the persisted
 `Ticket`; insert the supplied record and honor the admission limit in that
-transaction.
+transaction. `ticket.callback` is the caller-supplied destination, or
+`None`. `await ticket.create(callback=CallbackTarget(url, secret))`
+replaces it after the same `CallbackPolicy` check.
+`await ticket.create(finished={"result": ...})` or
+`finished={"error": "..."}` creates the ticket and then settles it, so the
+start reply can include `result` or `error`.
 
 External tools are offered as tickets, Events, and callbacks, not native
 Tasks. They don't use leases or automatic recovery. The external system

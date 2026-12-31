@@ -9,6 +9,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -111,6 +112,23 @@ async def test_park_reply_carries_callback_args(receiver_daemon, handoff, origin
         assert "webhook_secret" not in d.store.get(out["parked_id"]).public()
         assert await asyncio.to_thread(_get, d.webhooks.base_url + "/.well-known/mcp-webhook-receiver.json") == \
             (200, {"receivers": ["/webhook/"]})
+    finally:
+        await d.webhooks.stop()
+
+
+async def test_park_reply_adds_internal_callback_url_only_when_configured(receiver_daemon, cfg, handoff, origin):
+    d = await receiver_daemon()
+    try:
+        plain = await d.park(handoff, {"kind": "webhook"}, origin=origin)
+        assert "internal_callback_url" not in plain["callback"]
+        cfg.hosted.internal_url = "http://taskparking:8787"
+        hosted = await d.park(handoff, {"kind": "webhook"}, origin=origin)
+        callback = hosted["callback"]
+        assert callback["callback_url"] == hosted["webhook_url"]
+        assert callback["internal_callback_url"] == (
+            "http://taskparking:8787" + urlsplit(callback["callback_url"]).path
+        )
+        assert urlsplit(callback["internal_callback_url"]).path == urlsplit(callback["callback_url"]).path
     finally:
         await d.webhooks.stop()
 

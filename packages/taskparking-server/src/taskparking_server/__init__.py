@@ -46,9 +46,9 @@ from taskparking_server.store import Delivery, LeasedTicketStore, NewTicket, Ter
 from taskparking_server.tickets import MemoryTicketStore, SQLiteTicketStore, _json_value, lease_is_orphaned, make_owner_id
 
 __all__ = ["Parkable", "Ticket", "TicketStore", "LeasedTicketStore", "SQLiteTicketStore", "MemoryTicketStore",
-           "NewTicket", "NewTicketContext", "Delivery", "is_watcher", "require_noninteractive", "NonInteractiveError",
-           "current_ticket", "CallbackPolicy", "CallbackRejected", "LOCAL_DEV", "STRICT", "send_ticket_callback",
-           "FinishedTicket", "FinishedTickets", "add_ticket_events", "read_ticket_finished"]
+           "NewTicket", "NewTicketContext", "CallbackTarget", "Delivery", "is_watcher", "require_noninteractive",
+           "NonInteractiveError", "current_ticket", "CallbackPolicy", "CallbackRejected", "LOCAL_DEV", "STRICT",
+           "send_ticket_callback", "FinishedTicket", "FinishedTickets", "add_ticket_events", "read_ticket_finished"]
 __version__ = "0.3.0"
 
 log = logging.getLogger("taskparking_server")
@@ -58,6 +58,16 @@ _CURRENT_TICKET: contextvars.ContextVar["Ticket | None"] = contextvars.ContextVa
 _ACTIVE_LEASE: contextvars.ContextVar[tuple["Parkable", str, str] | None] = contextvars.ContextVar(
     "ticket_finish_lease", default=None,
 )
+
+
+def _finished_outcome(finished: dict[str, Any] | None) -> dict[str, Any] | None:
+    if finished is None:
+        return None
+    if not isinstance(finished, dict) or set(finished) not in ({"result"}, {"error"}):
+        raise ValueError('finished must be {"result": ...} or {"error": "..."}')
+    if "error" in finished and (not isinstance(finished["error"], str) or not finished["error"]):
+        raise ValueError("finished error must be a non-empty string")
+    return finished
 
 
 def current_ticket() -> "Ticket | None":
@@ -95,13 +105,26 @@ class _Create(Protocol):
     async def __call__(self, record: NewTicket, *, max_pending: int | None = None) -> Ticket: ...
 
 
+@dataclass(frozen=True)
+class CallbackTarget:
+    """A callback destination: the URL and optional Standard Webhooks secret."""
+
+    url: str
+    secret: str | None = None
+
+
 class NewTicketContext:
     """Create the ticket, optionally alongside application rows in your own transaction."""
 
-    def __init__(self, record: NewTicket, create: _Create, max_pending: int | None) -> None:
+    def __init__(self, record: NewTicket, create: _Create, max_pending: int | None, *,
+                 policy: CallbackPolicy | None = None,
+                 finish: Callable[..., Awaitable[Ticket]] | None = None) -> None:
         self.record = record
+        self._caller = record
         self._create = create
         self._max_pending = max_pending
+        self._policy = policy
+        self._finish = finish
         self._started = False
         self._ticket: Ticket | None = None
 
@@ -109,16 +132,42 @@ class NewTicketContext:
     def id(self) -> str:
         return self.record.id
 
-    async def create(self, creator: _Create | None = None) -> Ticket:
-        """Call once. A custom creator must return after committing the prepared ticket."""
+    @property
+    def callback(self) -> CallbackTarget | None:
+        """The callback the caller supplied on the start call, if any."""
+        if self._caller.callback_url is None:
+            return None
+        return CallbackTarget(self._caller.callback_url, self._caller.callback_secret)
+
+    async def create(self, creator: _Create | None = None, *, callback: CallbackTarget | None = None,
+                     finished: dict[str, Any] | None = None) -> Ticket:
+        """Call once. A custom creator must return after committing the prepared ticket.
+
+        callback replaces the caller-supplied destination and is checked with the same
+        CallbackPolicy. finished creates the ticket, then settles it: {"result": ...}
+        for done, or {"error": "..."} for failed.
+        """
         if self._started:
             raise RuntimeError("the ticket has already been submitted for creation")
+        outcome = _finished_outcome(finished)
+        if callback is not None:
+            if not isinstance(callback, CallbackTarget):
+                raise TypeError("callback must be a CallbackTarget")
+            if self._policy is None:
+                raise CallbackRejected("callbacks are disabled")
+            check_callback(callback.url, callback.secret, self._policy)
+            self.record = replace(self.record, callback_url=callback.url, callback_secret=callback.secret)
         self._started = True
         result = await (creator if creator is not None else self._create)(self.record, max_pending=self._max_pending)
-        if (result.id, result.style, result.principal, result.tool) != (
-            self.record.id, self.record.style, self.record.principal, self.record.tool
+        if (result.id, result.style, result.principal, result.tool, result.callback_url, result.callback_secret) != (
+            self.record.id, self.record.style, self.record.principal, self.record.tool,
+            self.record.callback_url, self.record.callback_secret
         ):
             raise ValueError("the custom creator must insert and return the prepared ticket")
+        if outcome is not None:
+            if self._finish is None:
+                raise RuntimeError("this ticket context cannot finish a ticket")
+            result = await self._finish(result.id, **outcome)
         self._ticket = result
         return result
 
@@ -432,7 +481,10 @@ class Parkable:
 
                 async def accept() -> Ticket:
                     if not managed:
-                        ctx = NewTicketContext(record, self.store.create, self.max_pending_tickets)
+                        ctx = NewTicketContext(
+                            record, self.store.create, self.max_pending_tickets,
+                            policy=self.callbacks, finish=self._finish_created,
+                        )
                         try:
                             await fn(*bound.args, **bound.kwargs, ticket=ctx)
                         except Exception as e:
@@ -579,6 +631,11 @@ class Parkable:
             return await self._visible_ticket(ticket_id)
         except AuthorizationError:
             return None
+
+    async def _finish_created(self, ticket_id: str, *, result: Any = None, error: str | None = None) -> Ticket:
+        if error is not None:
+            return await self.fail(ticket_id, error=error)
+        return await self.finish(ticket_id, result=result)
 
     async def finish(self, ticket_id: str, *, result: Any) -> Ticket:
         """Complete an external ticket, or complete the managed ticket owned by this execution."""

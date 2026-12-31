@@ -81,6 +81,7 @@
 # host = "127.0.0.1"          # behind a TLS reverse proxy
 # port = 8000
 # public_url = "https://tp.example.com"
+# internal_url = "http://taskparking:8787"  # private origin for a server next to TaskParking
 # mcp_path = "/mcp"
 # auth = "tokens+oidc"        # tokens | oidc | tokens+oidc | none (127.0.0.1 only, for tests)
 # tenant_claim = "tid"        # which sign-in claim names the company / the user / their email

@@ -6,6 +6,7 @@ enabled = true
 host = "0.0.0.0"                       # inside the container; publish only to 127.0.0.1 or your proxy
 port = 8000
 public_url = "https://tp.example.com"  # EDIT: the HTTPS URL your proxy serves
+# internal_url = "http://taskparking:8787"  # origin a server on the same private network uses
 auth = "tokens+oidc"                   # or "tokens" to start without company sign-in
 # allowed_tenants = ["<your Entra directory id>"]   # EDIT if the Entra app is multi-tenant
 

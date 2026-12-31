@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse
 from test_ticket_access import _certificates, _http, _owner, _verifier
 
 from examples.approval_desk.store import ApprovalStore
-from taskparking_server import NewTicketContext, Parkable, current_ticket
+from taskparking_server import CallbackTarget, LOCAL_DEV, NewTicketContext, Parkable, current_ticket
 from taskparking_server.store import CONTINUATION_MAX, NewTicket, Ticket
 from taskparking_server.tickets import MemoryTicketStore
 
@@ -193,6 +193,81 @@ async def test_external_custom_creator_commits_approval_and_gets_admission_limit
         await pk.finish(accepted.id, result={"approved": True})
         assert await store.pending_approval("Fence permit") is None
         assert (await client.call_tool("check_ticket", {"ticket_id": accepted.id})).data["result"] == {"approved": True}
+
+
+async def test_external_handler_sees_caller_callback_and_can_override_it():
+    store = MemoryTicketStore()
+    mcp = FastMCP("external-callback")
+    pk = Parkable(mcp, store=store, tasks=False, events=False, auto_deliver=False, callbacks=LOCAL_DEV)
+    seen = []
+    caller = "https://hooks.example.com/caller"
+    caller_secret = new_webhook_secret()
+    override = CallbackTarget("http://127.0.0.1:8787/override", new_webhook_secret())
+
+    @pk.external(start_name="submit")
+    async def submit(*, ticket: NewTicketContext) -> None:
+        seen.append(ticket.callback)
+        await ticket.create(callback=override)
+
+    async with Client(mcp) as client:
+        none = (await client.call_tool("submit", {})).data
+        supplied = (await client.call_tool(
+            "submit", {"callback_url": caller, "callback_secret": caller_secret},
+        )).data
+        assert seen == [None, CallbackTarget(caller, caller_secret)]
+        stored_none = await store.get(none["ticket_id"])
+        stored_supplied = await store.get(supplied["ticket_id"])
+        assert (stored_none.callback_url, stored_none.callback_secret) == (override.url, override.secret)
+        assert (stored_supplied.callback_url, stored_supplied.callback_secret) == (override.url, override.secret)
+
+
+async def test_external_override_callback_is_rejected_by_policy():
+    store = MemoryTicketStore()
+    mcp = FastMCP("external-callback-policy")
+    pk = Parkable(mcp, store=store, tasks=False, events=False, auto_deliver=False)
+    created = []
+
+    @pk.external(start_name="submit")
+    async def submit(*, ticket: NewTicketContext) -> None:
+        created.append(ticket.id)
+        await ticket.create(callback=CallbackTarget("http://example.test/receipt"))
+
+    async with Client(mcp) as client:
+        error = await client.call_tool("submit", {}, raise_on_error=False)
+        assert error.is_error
+        ticket_id, = created
+        assert await store.get(ticket_id) is None
+
+
+async def test_external_create_finished_settles_before_the_start_reply():
+    store = MemoryTicketStore()
+    mcp = FastMCP("external-finished")
+    pk = Parkable(mcp, store=store, tasks=False, events=False, auto_deliver=False)
+    prepared = []
+
+    async def persist(record: NewTicket, *, max_pending: int | None) -> Ticket:
+        prepared.append(record)
+        return await store.create(record, max_pending=max_pending)
+
+    @pk.external(start_name="finish_now")
+    async def finish_now(*, ticket: NewTicketContext) -> None:
+        created = await ticket.create(persist, finished={"result": {"ready": True}})
+        assert created.status == "done" and created.result == {"ready": True}
+
+    @pk.external(start_name="fail_now")
+    async def fail_now(*, ticket: NewTicketContext) -> None:
+        created = await ticket.create(finished={"error": "rejected immediately"})
+        assert created.status == "failed" and created.error == "rejected immediately"
+
+    async with Client(mcp) as client:
+        done = (await client.call_tool("finish_now", {})).data
+        failed = (await client.call_tool("fail_now", {})).data
+        assert done["status"] == "done" and done["result"] == {"ready": True}
+        assert failed["status"] == "failed" and failed["error"] == "rejected immediately"
+        pending, = prepared
+        assert pending.style == "external"
+        stored = await store.get(done["ticket_id"])
+        assert stored.status == "done" and stored.result == {"ready": True}
 
 
 async def test_external_cancel_hook_controls_finality():

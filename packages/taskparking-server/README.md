@@ -47,8 +47,14 @@ async def export_ready(ticket_id: str, download_url: str) -> None:
 Commit before a worker can report completion, or pass an async
 `custom_creator(record: NewTicket, *, max_pending: int | None) -> Ticket` to
 `await ticket.create(custom_creator)` if your backend can commit the ticket
-and enqueue work in one transaction. If the handler doesn't call `create()`,
-`Parkable` creates the ticket after the handler returns successfully.
+and enqueue work in one transaction. `ticket.callback` is the destination
+the caller supplied, or `None`. `create(callback=CallbackTarget(url, secret))`
+replaces it after the same `CallbackPolicy` check. `create(finished={"result": ...})`
+or `finished={"error": "..."}` creates the ticket and then settles it, so
+the start reply can include `result` or `error`. If the handler doesn't
+call `create()`, `Parkable` creates the ticket after the handler returns
+successfully.
+
 External tools don't register native Tasks and have no worker leases or
 automatic recovery. Use `await parkable.fail(ticket_id, error=...)` when
 work fails, and supply `on_cancel` to let the backend handle cancellation.

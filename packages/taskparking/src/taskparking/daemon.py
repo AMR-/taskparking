@@ -19,6 +19,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from taskparking import __version__, events_adapter, models, stdwebhooks
 from taskparking import watcher as watcher_mod
@@ -352,6 +353,9 @@ class Daemon:
                 out["webhook_url"] = url
                 out["webhook_secret"] = p.webhook_secret
                 out["callback"] = {"callback_url": url, "callback_secret": p.webhook_secret}
+                if self.cfg.hosted.internal_url:
+                    path = urlsplit(url).path
+                    out["callback"]["internal_callback_url"] = self.cfg.hosted.internal_url.rstrip("/") + path
                 out["next"] += (" Give webhook_url to the system that will finish this; POST <json result> "
                                 'or {"status": "failed", "error": "..."} for a failure. A ticket server that takes '
                                 "callback_url and callback_secret (convention level 3) gets both from `callback`: "

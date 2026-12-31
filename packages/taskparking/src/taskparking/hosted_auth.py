@@ -17,10 +17,11 @@ from __future__ import annotations
 
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 from taskparking.config import Config, HostedConfig, expand_env
 from taskparking.identity import TOKEN_PREFIX, AccessDenied, Identity, StoredTokens, identity_from_claims
-from taskparking.wakers.httppost import LOCAL_HOSTS, https_base_url
+from taskparking.wakers.httppost import LOCAL_HOSTS, absolute_http_url, https_base_url
 
 
 class AuthMode(Enum):
@@ -54,7 +55,20 @@ def hosted_auth_mode(hosted: HostedConfig) -> AuthMode:
             https_base_url(hosted.public_url)
         except ValueError:
             raise RuntimeError("[hosted].public_url must be an HTTPS origin (HTTP only on loopback)") from None
+    if hosted.internal_url is not None:
+        try:
+            _internal_origin(hosted.internal_url)
+        except ValueError:
+            raise RuntimeError("[hosted].internal_url must be an HTTP(S) origin with no path") from None
     return mode
+
+
+def _internal_origin(url: str) -> str:
+    parts = absolute_http_url(url)
+    parsed = urlsplit(url)
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("internal_url must be an origin")
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def _fastmcp_auth_base() -> tuple[Any, Any]:

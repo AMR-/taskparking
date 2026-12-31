@@ -269,6 +269,7 @@ class HostedConfig:
     host: str = "127.0.0.1"
     port: int = 8000
     public_url: str | None = None          # https://tp.example.com  (no path)
+    internal_url: str | None = None        # http://taskparking:8787 for a server on the same private network
     mcp_path: str = "/mcp"
     auth: str = "tokens+oidc"
     oidc: dict[str, Any] = field(default_factory=dict)

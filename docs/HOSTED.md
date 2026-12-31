@@ -130,6 +130,7 @@ enabled = true
 host = "127.0.0.1"          # behind your TLS proxy ("0.0.0.0" inside a container)
 port = 8000
 public_url = "https://tp.example.com"
+# internal_url = "http://taskparking:8787"  # a server on the same private network
 mcp_path = "/mcp"
 auth = "tokens+oidc"        # tokens | oidc | tokens+oidc | none (direct loopback development only)
 default_tenant = "default"
@@ -165,6 +166,12 @@ and forward `X-Forwarded-*`.
 `public_url` must be the exact HTTPS origin people use (no path). It's
 used for webhook URLs, OAuth redirects (`{public_url}/auth/callback`) and
 OAuth metadata. The MCP endpoint is `{public_url}{mcp_path}`.
+
+`internal_url` is optional. Set it to the origin a server on the same
+private network uses to reach this TaskParking, for example
+`http://taskparking:8787`. A webhook park reply then adds
+`callback.internal_callback_url`: the same `/webhook/<token>` path on that
+origin. `callback_url` stays the public URL.
 
 ## 4. Sign-in
 
