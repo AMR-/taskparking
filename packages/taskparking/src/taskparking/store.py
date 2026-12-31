@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS parked (
     wake_started_at {REAL},
     wake_destination TEXT,
     notify_destinations TEXT,
-    strict_expiry INTEGER NOT NULL DEFAULT 0
+    strict_expiry INTEGER NOT NULL DEFAULT 0,
+    resume_instruction TEXT
 );
 CREATE INDEX IF NOT EXISTS parked_status_idx ON parked(status, next_poll_at);
 CREATE INDEX IF NOT EXISTS parked_webhook_idx ON parked(webhook_token);
@@ -164,6 +165,7 @@ COLUMNS = [
     "origin_machine", "wake_link", "webhook_secret", "wake_attempt", "finalized_at",
     "upstream_scope", "upstream_cwd", "upstream_binding", "wake_started_at",
     "wake_destination", "notify_destinations", "wake_event", "strict_expiry",
+    "resume_instruction",
 ]
 
 # Columns added after v0.1's schema; older stores get them with ALTER TABLE on open.
@@ -188,6 +190,7 @@ ADDED_COLUMNS: dict[str, str] = {
     "wake_destination": "TEXT",
     "notify_destinations": "TEXT",
     "strict_expiry": "INTEGER NOT NULL DEFAULT 0",
+    "resume_instruction": "TEXT",
 }
 
 ADDED_USER_COLUMNS = {

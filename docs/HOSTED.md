@@ -477,6 +477,13 @@ include TaskParking's tools in its own endpoint and park on the caller's
 behalf, so customers add one connector. Use the same tool names and the
 instructions block so agents behave the same either way.
 
+If that service offers its own resume tool, pass `resume_instruction` on
+`/api/rpc` `park`. It is plain text, at most 500 characters, with newlines
+collapsed. When set, the wake prompt uses that sentence instead of the
+instruction to call TaskParking's `resume` tool, and the park ID is left
+out of the prompt text. The result preview stays labelled UNTRUSTED.
+Structured waker fields such as `park_id` are unchanged.
+
 ## 9. Security
 
 - **Application access.** MCP, RPC, and relay calls require sign-in by default.

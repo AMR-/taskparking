@@ -338,6 +338,42 @@ async def test_power_automate_target_and_non_retryable_failure(make_daemon, cfg,
     assert len(stub.requests) == 2  # 409 is not retried
 
 
+async def test_resume_instruction_reaches_prompt_wakers(make_daemon, cfg, clock, handoff):
+    instruction = "Call the desk tool collect with the ticket from the note."
+    with Stub([(200, {}), (202, {}), (200, {})]) as stub:
+        cfg.targets = {
+            "copilot": {"type": "power_automate", "url": stub.url + "/flow"},
+            "gpt": {"type": "chatgpt", "trigger_id": "agtch_x1", "token": "t", "api_base": stub.url},
+            "hook": {"type": "webhook", "url": stub.url + "/wake"},
+        }
+        d = make_daemon()
+        parks = {}
+        for name in ("copilot", "gpt", "hook"):
+            parks[name] = (await d.park(handoff, {"kind": "timer", "in_seconds": 5}, waker=name,
+                                        identity=ALICE, resume_instruction=instruction))["parked_id"]
+            clock.advance(6)
+            await d.tick()
+        relay_id = (await d.park(handoff, {"kind": "timer", "in_seconds": 5}, origin=LAPTOP, waker="command",
+                                 identity=ALICE, resume_instruction=instruction))["parked_id"]
+        clock.advance(6)
+        await d.tick()
+        await d.watcher.drain()
+
+    flow, chat, hook = [req["json"] for req in stub.requests]
+    assert flow["park_id"] == parks["copilot"]
+    assert instruction in flow["message"] and parks["copilot"] not in flow["message"]
+    assert chat["conversation_key"] == f"taskparking-{parks['gpt']}"
+    assert instruction in chat["input"] and parks["gpt"] not in chat["input"]
+    assert hook["parked"]["parked_id"] == parks["hook"]
+    assert instruction in hook["prompt"] and parks["hook"] not in hook["prompt"]
+    job = (await d.relay_poll("lap-1", 0, identity=ALICE))["jobs"][0]
+    assert job["payload"]["parked_id"] == relay_id
+    assert instruction in job["payload"]["prompt"] and relay_id not in job["payload"]["prompt"]
+    for prompt in (flow["message"], chat["input"], hook["prompt"], job["payload"]["prompt"]):
+        assert "Call the TaskParking tool `resume`" not in prompt
+        assert "UNTRUSTED" in prompt
+
+
 # -- the hosted HTTP routes, served for real ------------------------------------------------------
 
 

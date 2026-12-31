@@ -40,12 +40,19 @@ def build_prompt(parked: Parked, outcome: str) -> str:
     handoff and result come from the `resume` tool. The upstream result is
     labelled untrusted because it is injected into a model session."""
     first_lines = " ".join(parked.handoff.split())[:240]
-    lines = [
-        f"[TaskParking] Park {parked.id} finished with status: {outcome}.",
-        f"Call the TaskParking tool `resume` with parked_id=\"{parked.id}\" to get the full handoff note and result, "
-        f"then continue the work described in the note.",
-        f"Handoff (start): {first_lines}",
-    ]
+    if parked.resume_instruction:
+        lines = [
+            f"[TaskParking] Park finished with status: {outcome}.",
+            parked.resume_instruction,
+            f"Handoff (start): {first_lines}",
+        ]
+    else:
+        lines = [
+            f"[TaskParking] Park {parked.id} finished with status: {outcome}.",
+            f"Call the TaskParking tool `resume` with parked_id=\"{parked.id}\" to get the full handoff note and result, "
+            f"then continue the work described in the note.",
+            f"Handoff (start): {first_lines}",
+        ]
     if parked.result is not None:
         src = parked.upstream_server or parked.wait_kind
         lines.append(

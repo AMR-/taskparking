@@ -57,9 +57,24 @@ _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _MACHINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _AGENTS = {"claude", "codex", "opencode", "unknown"}
 LABEL_MAX = 80
+RESUME_INSTRUCTION_MAX = 500
 NOTIFY_MAX = 20
 LOCAL_AGENTS = {"claude", "codex", "opencode"}
 EVENT_DELIVERY = {"auto", "poll", "webhook"}  # event parks; push isn't used (one open request per park)
+
+
+def clean_resume_instruction(value: str | None) -> str | None:
+    """Plain one-line text that replaces the wake prompt's resume sentence."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("resume_instruction must be plain text")
+    text = " ".join(value.split())
+    if not text:
+        raise ValueError("resume_instruction must be non-empty")
+    if len(text) > RESUME_INSTRUCTION_MAX:
+        raise ValueError(f"resume_instruction is longer than {RESUME_INSTRUCTION_MAX} characters")
+    return text
 
 
 def clean_label(label: str | None) -> str | None:
@@ -239,8 +254,10 @@ class Daemon:
         label: str | None = None,
         notify: list[str] | None = None,
         identity: Identity | None = None,
+        resume_instruction: str | None = None,
     ) -> dict[str, Any]:
         warnings = validate(handoff)
+        resume_instruction = clean_resume_instruction(resume_instruction)
         ident = identity or LOCAL
         origin = clean_origin(origin)
         now = self.clock.now()
@@ -270,6 +287,7 @@ class Daemon:
             user_id=ident.user,
             user_email=ident.email,
             label=clean_label(label),
+            resume_instruction=resume_instruction,
             notify=notify,
             platform=platform,
             origin_machine=machine,

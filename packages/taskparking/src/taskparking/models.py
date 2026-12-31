@@ -100,6 +100,8 @@ class Parked:
     user_email: str | None = None   # hosted: the signed-in user's address, for the built-in `me` contact
     # what people see in notifications and lists (short, one line, written by the agent)
     label: str | None = None
+    # optional replacement for the wake prompt's resume sentence; omitted from public()
+    resume_instruction: str | None = None
     # contact ids to notify; None = the configured default
     notify: list[str] | None = None
     # where the parking agent runs: local | copilot | chatgpt | <target type> | unknown

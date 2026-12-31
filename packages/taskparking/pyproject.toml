@@ -1,6 +1,6 @@
 [project]
 name = "taskparking"
-version = "0.2.0"
+version = "0.3.3"
 description = "Park MCP agent work that is waiting on a long-running result; wake it when the result arrives."
 readme = "README.md"
 license = "MIT"
